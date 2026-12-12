@@ -36,8 +36,8 @@ Rune's own GPU renderer, with no webview and no JavaScript in the shipped app.
   breadcrumb, navigation rail, details and large-icon views, sortable columns,
   group by date, compact density.
 - **Real file operations.** Copy, cut and paste with a conflict prompt, delete to
-  the trash, rename in place, new folder, properties, and open with any
-  registered application.
+  the trash, rename in place, new folder or file, properties, set a picture as
+  the wallpaper, and open with any registered application.
 - **Preview pane.** Picture thumbnails on a machine with nothing installed,
   video and PDF thumbnails where the desktop has a decoder for them, the first
   lines of a text file, and the details of whatever is focused. Pixels are

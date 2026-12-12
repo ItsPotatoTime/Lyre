@@ -48,6 +48,7 @@ mod shortcut;
 mod theme;
 mod updates;
 mod volumes;
+mod wallpaper;
 mod watch;
 
 // Metrics and colours sampled from the four reference captures. The chrome is
@@ -90,12 +91,14 @@ const CUSTOM_ITEMS: &[(&str, &str)] = &[
     ("favorite", "Add to favorites"),
     ("pin", "Pin to sidebar"),
     ("copy-path", "Copy path"),
+    ("wallpaper", "Set as wallpaper"),
     ("rename", "Rename"),
     ("cut", "Cut"),
     ("copy", "Copy"),
     ("delete", "Delete"),
     ("properties", "Properties"),
     ("new-folder", "New folder"),
+    ("new-file", "New file"),
     ("paste", "Paste"),
     ("refresh", "Refresh"),
     ("select-all", "Select all"),
@@ -564,6 +567,8 @@ enum Undo {
     Rename { from: PathBuf, to: PathBuf },
     /// A folder was made.
     Made { path: PathBuf },
+    /// An empty file was made.
+    MadeFile { path: PathBuf },
     /// Items were copied here, so taking it back deletes the copies. `replaced`
     /// holds what a Replace set aside, so undo can put the earlier state back.
     Copied {
@@ -603,8 +608,8 @@ struct IconDone {
     picture: Option<(u32, u32, Vec<u8>)>,
 }
 
-/// A modal dialog: delete confirmation, paste conflict, rename, new folder,
-/// default manager, update, or which application opens a file.
+/// A modal dialog: delete confirmation, paste conflict, rename, new folder or
+/// file, default manager, update, or which application opens a file.
 enum Dialog {
     Delete { permanent: bool, paths: Vec<PathBuf> },
     BinDelete { item: fileops::BinItem },
@@ -612,6 +617,7 @@ enum Dialog {
     PasteConflict { mode: fileops::Mode, sources: Vec<PathBuf>, target: PathBuf },
     Rename { path: PathBuf, edit: TextEdit },
     NewFolder { parent: PathBuf, edit: TextEdit },
+    NewFile { parent: PathBuf, edit: TextEdit },
     DefaultManager,
     Update,
     /// What can be said about one item, gathered when the dialog opens.
@@ -5449,8 +5455,12 @@ fn menu_overlay(s: &App, p: Paint) -> El {
                         menu_item(p, "Folder", Some(Ico::New), None, false)
                             .on_press(|s: &mut App| begin_new_folder(s)),
                     );
+                    rows.push(
+                        menu_item(p, "File", Some(Ico::New), None, false)
+                            .on_press(|s: &mut App| begin_new_file(s)),
+                    );
                     rows.push(menu_item(p, "Shortcut", Some(Ico::New), None, true));
-                    h += MENU_ROW_H * 2.0;
+                    h += MENU_ROW_H * 3.0;
                 }
                 DropMenu::Subfolders => {
                     if s.tail_folders.is_empty() {
@@ -5895,6 +5905,21 @@ fn menu_overlay(s: &App, p: Paint) -> El {
                         );
                         h += MENU_ROW_H;
                     }
+                    if !is_dir && wallpaper::can_set(&path) && menu_visible(s, "wallpaper") {
+                        let picture = path.clone();
+                        rows.push(
+                            menu_item(p, "Set as wallpaper", Some(Ico::SetBackground), None, false).on_press(
+                                move |s: &mut App| {
+                                    s.menu = None;
+                                    s.notice = match wallpaper::set(Path::new(&picture)) {
+                                        Ok(()) => "Wallpaper set".into(),
+                                        Err(e) => e,
+                                    };
+                                },
+                            ),
+                        );
+                        h += MENU_ROW_H;
+                    }
                     let actionable = entries_actionable(s);
                     for (id, label, icon) in [
                         ("rename", "Rename", Ico::Rename),
@@ -5976,6 +6001,13 @@ fn menu_overlay(s: &App, p: Paint) -> El {
                         rows.push(
                             menu_item(p, "New folder", Some(Ico::New), None, false)
                                 .on_press(|s: &mut App| begin_new_folder(s)),
+                        );
+                        h += MENU_ROW_H;
+                    }
+                    if menu_visible(s, "new-file") {
+                        rows.push(
+                            menu_item(p, "New file", Some(Ico::New), None, false)
+                                .on_press(|s: &mut App| begin_new_file(s)),
                         );
                         h += MENU_ROW_H;
                     }
@@ -7225,7 +7257,8 @@ fn dialog_buttons(dialog: Option<&Dialog>) -> Vec<DialogButton> {
         | Some(Dialog::BinDelete { .. })
         | Some(Dialog::BinEmpty)
         | Some(Dialog::Rename { .. })
-        | Some(Dialog::NewFolder { .. }) => vec![DialogButton::Cancel, DialogButton::Confirm],
+        | Some(Dialog::NewFolder { .. })
+        | Some(Dialog::NewFile { .. }) => vec![DialogButton::Cancel, DialogButton::Confirm],
         Some(Dialog::PasteConflict { .. }) => {
             vec![DialogButton::Cancel, DialogButton::KeepBoth, DialogButton::Overwrite]
         }
@@ -7257,7 +7290,7 @@ fn dialog_button_label(s: &App, button: DialogButton) -> String {
             | Some(Dialog::BinDelete { .. }) => "Delete permanently".into(),
             Some(Dialog::BinEmpty) => "Empty Recycle Bin".into(),
             Some(Dialog::Delete { .. }) => "Delete".into(),
-            Some(Dialog::NewFolder { .. }) => "Create".into(),
+            Some(Dialog::NewFolder { .. }) | Some(Dialog::NewFile { .. }) => "Create".into(),
             _ => "OK".into(),
         },
         DialogButton::KeepBoth => "Keep both".into(),
@@ -7328,6 +7361,7 @@ fn press_dialog_button(s: &mut App, button: DialogButton) {
             }
             Some(Dialog::Rename { .. }) => commit_rename(s),
             Some(Dialog::NewFolder { .. }) => commit_new_folder(s),
+            Some(Dialog::NewFile { .. }) => commit_new_file(s),
             _ => {}
         },
         DialogButton::KeepBoth | DialogButton::Overwrite => {
@@ -7568,9 +7602,10 @@ fn dialog_overlay(s: &App, p: Paint) -> El {
                         .child(dialog_buttons_el(s, p)),
                 )
         }
-        Dialog::NewFolder { edit, .. } => {
+        Dialog::NewFolder { edit, .. } | Dialog::NewFile { edit, .. } => {
+            let title = if matches!(dialog, Dialog::NewFile { .. }) { "New file" } else { "New folder" };
             base()
-                .child(text("New folder").font(TILE_TEXT).color(p.text))
+                .child(text(title).font(TILE_TEXT).color(p.text))
                 .child(
                     row()
                         .w_full()
@@ -7588,10 +7623,16 @@ fn dialog_overlay(s: &App, p: Paint) -> El {
                                 .single_line()
                                 .color(p.text)
                                 .on_edit(|s: &mut App| match &mut s.dialog {
-                                    Some(Dialog::NewFolder { edit, .. }) => edit,
+                                    Some(Dialog::NewFolder { edit, .. }) | Some(Dialog::NewFile { edit, .. }) => edit,
                                     _ => unreachable!(),
                                 })
-                                .on_submit(|s: &mut App, _tx: &mut Tx| commit_new_folder(s)),
+                                .on_submit(|s: &mut App, _tx: &mut Tx| {
+                                    if matches!(s.dialog, Some(Dialog::NewFile { .. })) {
+                                        commit_new_file(s)
+                                    } else {
+                                        commit_new_folder(s)
+                                    }
+                                }),
                         ),
                 )
                 .child(
@@ -9538,6 +9579,16 @@ fn take_back(action: &Undo) -> Stepped {
                 Stepped::stopped(action, format!("Could not remove the folder again: {e}"))
             }
         },
+        // Likewise only a file still empty: anything written into it since was
+        // never recorded, and undo must not throw it away.
+        Undo::MadeFile { path } => match fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_file() && meta.len() == 0 => match fs::remove_file(path) {
+                Ok(()) => Stepped::whole(action),
+                Err(e) => Stepped::stopped(action, format!("Could not remove the file again: {e}")),
+            },
+            Ok(_) => Stepped::kept(format!("{} has something in it now, so it was kept", path.display())),
+            Err(e) => Stepped::stopped(action, format!("Could not remove the file again: {e}")),
+        },
         Undo::Copied { pairs, replaced } => {
             // Pairs whose target was replaced are handled by the backup swap
             // below; removing them here would discard the earlier bytes.
@@ -9611,6 +9662,12 @@ fn put_back(action: &Undo) -> Stepped {
             Ok(()) => Stepped::whole(action),
             Err(e) => Stepped::stopped(action, format!("Could not make the folder again: {e}")),
         },
+        Undo::MadeFile { path } => {
+            match fs::OpenOptions::new().write(true).create_new(true).open(path) {
+                Ok(_) => Stepped::whole(action),
+                Err(e) => Stepped::stopped(action, format!("Could not make the file again: {e}")),
+            }
+        }
         Undo::Copied { pairs, replaced } => {
             // Recreate the plain copies first, then apply the replacements in
             // their original order: the last replacement of a target is the
@@ -9990,6 +10047,21 @@ fn begin_new_folder(s: &mut App) {
     open_dialog(s, Dialog::NewFolder { parent: s.root.clone(), edit });
 }
 
+/// Start a new empty file. The name is selected up to the extension, as
+/// Explorer does, so typing replaces the name and keeps the type.
+fn begin_new_file(s: &mut App) {
+    if s.view != View::Files {
+        s.notice = "Open a folder to create a file in".into();
+        return;
+    }
+    let mut edit = TextEdit::new("New file.txt");
+    edit.focused = true;
+    edit.anchor = 0;
+    edit.focus = "New file".chars().count();
+    s.menu = None;
+    open_dialog(s, Dialog::NewFile { parent: s.root.clone(), edit });
+}
+
 fn commit_rename(s: &mut App) {
     let Some(Dialog::Rename { path, edit }) = s.dialog.take() else { return };
     let name = edit.text.trim().to_string();
@@ -10031,6 +10103,24 @@ fn commit_new_folder(s: &mut App) {
     match fileops::create_folder(&parent, &name) {
         Ok(path) => {
             record_undo(s, Undo::Made { path });
+            if s.view == View::Files {
+                let root = s.root.clone();
+                set_location(s, root);
+            }
+        }
+        Err(e) => s.notice = e,
+    }
+}
+
+fn commit_new_file(s: &mut App) {
+    let Some(Dialog::NewFile { parent, edit }) = s.dialog.take() else { return };
+    let name = edit.text.trim().to_string();
+    if name.is_empty() {
+        return;
+    }
+    match fileops::create_file(&parent, &name) {
+        Ok(path) => {
+            record_undo(s, Undo::MadeFile { path });
             if s.view == View::Files {
                 let root = s.root.clone();
                 set_location(s, root);
@@ -10268,7 +10358,9 @@ fn dialog_key(s: &mut App, key: &Key) -> bool {
         return false;
     }
     let typing = match s.dialog.as_ref() {
-        Some(Dialog::Rename { edit, .. }) | Some(Dialog::NewFolder { edit, .. }) => edit.focused,
+        Some(Dialog::Rename { edit, .. })
+        | Some(Dialog::NewFolder { edit, .. })
+        | Some(Dialog::NewFile { edit, .. }) => edit.focused,
         _ => false,
     };
     if typing {
@@ -14408,6 +14500,31 @@ mod undo_tests {
 
         redo_last(&mut s);
         assert!(dir.join("made").is_dir(), "redo made it again");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn undo_takes_a_new_file_away_only_while_it_is_empty() {
+        let dir = scratch("newfile");
+        let mut s = open(&dir);
+        begin_new_file(&mut s);
+        let Some(Dialog::NewFile { edit, .. }) = s.dialog.as_ref() else {
+            panic!("the new file dialog opened");
+        };
+        assert_eq!(edit.text, "New file.txt");
+        assert_eq!((edit.anchor, edit.focus), (0, "New file".len()), "the name is selected, not the extension");
+        commit_new_file(&mut s);
+        let made = dir.join("New file.txt");
+        assert!(made.is_file(), "the file was made");
+
+        undo_last(&mut s);
+        assert!(!made.exists(), "undo took the empty file away");
+        redo_last(&mut s);
+        assert!(made.is_file(), "redo made it again");
+
+        std::fs::write(&made, b"typed since").unwrap();
+        undo_last(&mut s);
+        assert_eq!(std::fs::read(&made).unwrap(), b"typed since", "undo keeps a file with something in it");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

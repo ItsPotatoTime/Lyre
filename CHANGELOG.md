@@ -4,6 +4,13 @@ What changed, in the order it shipped. The release workflow reads the section
 for the tag being built and copies it into the draft release, so this file is the
 release notes rather than a second copy of them.
 
+## [Unreleased]
+
+### Added
+
+- **New file.** The New menu and the folder background menu can make an empty file as well as a folder. The name is preselected up to the extension, a taken name is numbered, and undo removes the file only while it is still empty.
+- **Set as wallpaper.** Right-clicking a PNG, JPEG, BMP, GIF or WebP picture offers `Set as wallpaper`, on Windows, macOS, and the KDE, GNOME, Cinnamon, MATE and XFCE desktops on Linux.
+
 ## [0.3.8]
 
 An incremental release improving the Open with dialog and native picker, search ranking and location navigation, file-operation progress tracking, window restore/placement, and sleep stability.

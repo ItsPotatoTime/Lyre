@@ -1462,6 +1462,20 @@ pub fn create_folder(parent: &Path, name: &str) -> Result<PathBuf, String> {
     Ok(path)
 }
 
+/// Make an empty file, numbered like Explorer's "New Text Document (2).txt"
+/// when the name is taken. `create_new` refuses rather than empties a file
+/// that appeared between choosing the name and making it.
+pub fn create_file(parent: &Path, name: &str) -> Result<PathBuf, String> {
+    check_new_name(name)?;
+    let path = free_path_for(&parent.join(name), false);
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .map_err(|e| format!("Could not create the file: {e}"))?;
+    Ok(path)
+}
+
 pub fn rename(path: &Path, new_name: &str) -> Result<PathBuf, String> {
     check_new_name(new_name)?;
     let parent = path.parent().ok_or("That item cannot be renamed.")?;
@@ -2420,6 +2434,20 @@ mod tests {
         let cancel = AtomicBool::new(false);
         delete(DeleteMode::Permanent, std::slice::from_ref(&a), &cancel, noop);
         assert!(!a.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn create_file_numbers_and_never_overwrites() {
+        let dir = scratch("create-file");
+        let first = create_file(&dir, "New file.txt").unwrap();
+        assert_eq!(first, dir.join("New file.txt"));
+        fs::write(&first, b"kept").unwrap();
+        let second = create_file(&dir, "New file.txt").unwrap();
+        assert_eq!(second, dir.join("New file (2).txt"));
+        assert_eq!(fs::read(&first).unwrap(), b"kept");
+        assert_eq!(fs::read(&second).unwrap(), b"");
+        assert!(create_file(&dir, "../escape.txt").is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 

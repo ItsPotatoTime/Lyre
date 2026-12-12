@@ -15,11 +15,14 @@ mut:
 	focus         int // index into the visible entries
 	status        string
 	show_hidden   bool
-	sort_key      int // 0 name, 1 size, 2 modified
+	sort_key      int // 0 name, 1 size, 2 modified, 3 type
 	sort_asc      bool = true
 	query         string
 	path_text     string
-	mode          int // 0 normal, 1 rename, 2 new folder, 3 paste conflict
+	preview_on    bool = true // the details pane, toggled from the command bar
+	vol_open      bool // the This PC rail group is expanded
+	hover         string // id of the control or row under the pointer
+	mode          int // 0 normal, 1 rename, 2 new folder, 3 paste conflict, 4 address edit
 	edit_text     string
 	edit_target   string
 	clip          []string
@@ -45,6 +48,7 @@ fn visible_entries(st &AppState) []fsmodel.Entry {
 	key := match st.sort_key {
 		1 { fsmodel.SortKey.size }
 		2 { fsmodel.SortKey.modified }
+		3 { fsmodel.SortKey.kind }
 		else { fsmodel.SortKey.name }
 	}
 	fsmodel.sort_entries(mut entries, key, st.sort_asc)

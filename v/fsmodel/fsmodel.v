@@ -20,6 +20,17 @@ pub enum SortKey {
 	name
 	size
 	modified
+	kind
+}
+
+// ext_of is the lowercase extension used by the kind sort: the part after
+// the last dot, '' for dotfiles and extensionless names.
+fn ext_of(name string) string {
+	idx := name.last_index('.') or { return '' }
+	if idx <= 0 {
+		return ''
+	}
+	return name[idx + 1..].to_lower()
 }
 
 // list_dir reads one directory. Entries whose metadata cannot be read are
@@ -87,6 +98,20 @@ pub fn sort_entries(mut entries []Entry, key SortKey, ascending bool) {
 				c = if a.modified < b.modified {
 					-1
 				} else if a.modified > b.modified {
+					1
+				} else {
+					0
+				}
+			}
+			.kind {
+				ea, eb := ext_of(a.name), ext_of(b.name)
+				c = if ea < eb {
+					-1
+				} else if ea > eb {
+					1
+				} else if a.name.to_lower() < b.name.to_lower() {
+					-1
+				} else if a.name.to_lower() > b.name.to_lower() {
 					1
 				} else {
 					0

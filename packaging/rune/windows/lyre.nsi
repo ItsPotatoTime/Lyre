@@ -1,5 +1,5 @@
 ; Lyre native (Rune) installer. Built by the release workflow with:
-;   makensis /DVERSION=<ver> /DBINARY=<path to lyre-rune.exe> /DOUTFILE=<out.exe> lyre.nsi
+;   makensis /DVERSION=<ver> /DBINARY=<path to lyre-rune.exe> /DDIALOG_DLL=<path to lyre_dialog.dll> /DOUTFILE=<out.exe> lyre.nsi
 ; Per-user install (no UAC): the folder-handler registration the app writes is
 ; per-user too, so everything stays in HKCU and %LOCALAPPDATA%.
 
@@ -12,6 +12,9 @@ Unicode true
 !endif
 !ifndef BINARY
   !define BINARY "lyre-rune.exe"
+!endif
+!ifndef DIALOG_DLL
+  !define DIALOG_DLL "lyre_dialog.dll"
 !endif
 !ifndef OUTFILE
   !define OUTFILE "Lyre-setup.exe"
@@ -57,6 +60,9 @@ Section "Install"
 
   SetOutPath "$INSTDIR"
   File /oname=Lyre.exe "${BINARY}"
+  ; Other apps' Open and Save dialogs. Lyre registers a copy of it under
+  ; %LOCALAPPDATA%\Lyre\dialog while it is the default file manager.
+  File /oname=lyre_dialog.dll "${DIALOG_DLL}"
 
   SetShellVarContext current
   CreateDirectory "$SMPROGRAMS\${PRODUCT}"
@@ -77,11 +83,16 @@ SectionEnd
 
 Section "Uninstall"
   SetShellVarContext current
+  ; Folders and other apps' Open and Save dialogs go back to whatever had them.
+  ExecWait '"$INSTDIR\Lyre.exe" --restore-default'
   Delete "$DESKTOP\${PRODUCT}.lnk"
   Delete "$SMPROGRAMS\${PRODUCT}\${PRODUCT}.lnk"
   Delete "$SMPROGRAMS\${PRODUCT}\Uninstall.lnk"
   RMDir "$SMPROGRAMS\${PRODUCT}"
   Delete "$INSTDIR\Lyre.exe"
+  Delete "$INSTDIR\lyre_dialog.dll"
+  ; A copy an app still has loaded stays until that app closes.
+  RMDir /r "$LOCALAPPDATA\Lyre\dialog"
   Delete "$INSTDIR\uninstall.exe"
   RMDir "$INSTDIR"
   DeleteRegKey HKCU "${REGKEY}"

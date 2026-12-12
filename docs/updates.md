@@ -52,9 +52,11 @@ macOS), signs it with `tauri signer sign` using the key above, and uploads a
 manifest fragment. A publish job merges the fragments into `latest.json` and
 attaches everything to a draft release.
 
-1. Bump the version in `rune-ui/Cargo.toml`. The updater compares the announced
-   version against `CARGO_PKG_VERSION` compiled into the running build, so it must
-   be higher than what people have for an offer to appear.
+1. Bump the version in `rune-ui/Cargo.toml`, and the same number in
+   `rune-ui/dialog/Cargo.toml` (the Open and Save dialog DLL, which writes it to
+   its log). The updater compares the announced version against
+   `CARGO_PKG_VERSION` compiled into the running build, so it must be higher than
+   what people have for an offer to appear.
 2. Add a `## [0.3.0]` section to `CHANGELOG.md`; it becomes the release notes.
 3. Commit, then tag: `git tag v0.3.0 && git push origin v0.3.0`.
 4. **Publish the draft.** `releases/latest/download/latest.json` only resolves to

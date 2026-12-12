@@ -54,6 +54,12 @@ Rune's own GPU renderer, with no webview and no JavaScript in the shipped app.
   mail client — gets the same treatment, and an outgoing drag offers both copy
   and move so browsers accept it too.
   [How it works](docs/behaviour.md#drag-and-drop)
+- **Other apps' Open and Save dialogs (Windows).** While Lyre is the default
+  file manager, the "Browse" or "Save as" window another program opens is a
+  Lyre window with a file name box, the program's file types and its own OK
+  button. Anything Lyre cannot show, such as a dialog with the program's own
+  extra controls, falls back to Windows' dialog.
+  [How it works](docs/platforms.md#being-other-apps-open-and-save-dialog)
 - **Volumes, pins and safe eject.** This PC lists devices rather than mounts, a
   removable volume can be ejected without unplugging it, and folders can be
   pinned to Quick access. A stick plugged in while the window is open appears on
@@ -236,6 +242,8 @@ Platform differences are real and are described in
 - Being the default folder handler exists on Linux (a `.desktop` entry claiming
   `inode/directory`) and on Windows (a per-user override of the shell's folder
   verb, no administrator rights). macOS has no route: Finder is the shell.
+- Being other apps' Open and Save dialog exists on Windows only. Linux apps ask
+  the desktop portal for their file chooser, which Lyre does not provide yet.
 - Open with hands off to the system picker on Windows, and reads `.desktop`
   entries on Linux, where the default is set through `xdg-mime`.
 - The items other programs add to the system's context menu are a Windows
@@ -283,7 +291,9 @@ rune-ui/
   src/metadata.rs       what a file can say about itself
   src/theme.rs          the appearance, and following the desktop
   src/openwith.rs       which applications can open a file
-  src/defaultmanager.rs which program opens folders
+  src/defaultmanager.rs which program opens folders and other apps' file dialogs
+  src/picker.rs         answering another app's Open or Save dialog
+  dialog/               the Windows DLL that hands those dialogs to Lyre
   src/updates.rs        updates from Lyre's own releases, signature checked
   src/frame.rs          per-platform window behaviour
   src/volumes.rs        drives and mounts

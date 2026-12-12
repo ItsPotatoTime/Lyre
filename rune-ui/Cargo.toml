@@ -4,7 +4,14 @@ version = "0.3.8"
 edition = "2024"
 description = "Experimental native Rune rendering of Lyre's Explorer shell"
 
+[workspace]
+# The Open/Save dialog DLL is its own crate so `cargo build --workspace` writes
+# lyre_dialog.dll beside the executable; Lyre also reads its request types.
+members = [".", "dialog"]
+
 [dependencies]
+# Lyre as other apps' Open and Save dialog: the request and answer it reads.
+lyre-dialog = { path = "dialog" }
 # Pre-release: pin a rev of dev, as Rune's README requires. dev is never rewritten.
 rune = { git = "https://github.com/anomalyco/rune", rev = "c0f6d48d67726d8c78e0f5c8367b3c16a5bdad37", default-features = false }
 # The fuzzy matcher behind the old app's search (and Helix): scoring + match indices.

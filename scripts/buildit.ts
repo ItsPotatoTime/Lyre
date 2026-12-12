@@ -187,11 +187,12 @@ if (flag("rune") || !existsSync(join(root, "src-tauri", "Cargo.toml"))) {
   if (dryRun) {
     console.log(
       colour.dim(
-        `  would run: ${cargoBin()} build${debug ? "" : " --release"} --manifest-path rune-ui/Cargo.toml`,
+        `  would run: ${cargoBin()} build${debug ? "" : " --release"} --workspace --manifest-path rune-ui/Cargo.toml`,
       ),
     );
   } else {
-    const code = runeCargo(debug ? ["build"] : ["build", "--release"]);
+    // --workspace builds lyre_dialog.dll beside the executable as well.
+    const code = runeCargo(debug ? ["build", "--workspace"] : ["build", "--release", "--workspace"]);
     if (code !== 0) fail(`cargo build exited with ${code}`);
     console.log(
       `\n${colour.green("done")} rune-ui/target/${debug ? "debug" : "release"}/lyre-rune`,

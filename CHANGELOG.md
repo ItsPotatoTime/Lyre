@@ -10,6 +10,7 @@ release notes rather than a second copy of them.
 
 - **New file.** The New menu and the folder background menu can make an empty file as well as a folder. The name is preselected up to the extension, a taken name is numbered, and undo removes the file only while it is still empty.
 - **Set as wallpaper.** Right-clicking a PNG, JPEG, BMP, GIF or WebP picture offers `Set as wallpaper`, on Windows, macOS, and the KDE, GNOME, Cinnamon, MATE and XFCE desktops on Linux.
+- **Lyre as other apps' Open and Save dialog (Windows).** While Lyre is the default file manager, "Browse", "Open" and "Save as" windows from other programs open in Lyre, with a file name box, the program's file types, a replace prompt and an option to use Windows' dialog instead. Programs that add their own controls to the dialog keep Windows' dialog. The DLL behind it is adapted from rustyfiles (MIT).
 
 ## [0.3.8]
 

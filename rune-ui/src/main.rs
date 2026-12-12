@@ -42,6 +42,7 @@ mod legacy;
 mod metadata;
 mod openwith;
 mod osdrag;
+mod picker;
 mod search;
 mod shell;
 mod shortcut;
@@ -471,6 +472,8 @@ enum DropMenu {
     Filter,
     More,
     Subfolders,
+    /// The picker's file types.
+    PickType,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1080,6 +1083,8 @@ struct App {
     rect_filter: Live<[f32; 4]>,
     rect_more: Live<[f32; 4]>,
     rect_window: Live<[f32; 4]>,
+    /// The picker's file type button, for anchoring its list.
+    rect_pick_type: Live<[f32; 4]>,
     laid_out_window: std::cell::Cell<[f32; 4]>,
     pending_reveal_path: Option<String>,
     /// Fixture views arrive in the authored order of the reference captures;
@@ -1115,6 +1120,33 @@ struct App {
     /// tab's live state stays in the flat fields above; this holds the rest.
     tabs: Vec<Tab>,
     active_tab: usize,
+    /// Set when this window is another app's Open, Save or Select Folder
+    /// dialog: the picker bar's state. The request itself is in `picker`.
+    pick: Option<Pick>,
+}
+
+/// The picker bar: the name box, the file type showing, and a pending
+/// "replace it?" question.
+struct Pick {
+    name: TextEdit,
+    /// 0-based index into the request's file types.
+    filter: usize,
+    /// The box's text as the selection last wrote it, and the paths it stands
+    /// for: a search result's name alone would resolve in the wrong folder.
+    from_selection: Option<(String, Vec<PathBuf>)>,
+    /// A file that exists and was asked about once; a second OK replaces it.
+    confirm: Option<PathBuf>,
+}
+
+impl Pick {
+    fn new(request: &picker::Request) -> Pick {
+        let mut name = TextEdit::new(request.file_name.clone());
+        // A Save dialog starts in its name box, as Windows' does.
+        name.focused = request.mode == picker::Mode::Save;
+        name.anchor = 0;
+        name.focus = name.text.chars().count();
+        Pick { name, filter: picker::first_filter(request), from_selection: None, confirm: None }
+    }
 }
 
 /// One tab's navigation state: where it is, how it got there, and what it
@@ -2139,6 +2171,7 @@ fn refresh_visible(s: &mut App) {
             (q.is_empty() || e.name.to_lowercase().contains(&q))
                 && entry_visible(s, e)
                 && s.filter.matches(e)
+                && pick_shows(s, e)
         })
         .collect();
     if !s.keep_order {
@@ -2313,7 +2346,9 @@ fn poll(s: &mut App, _t: f64, tx: &mut Tx) -> bool {
     // off-thread and the offer only appears where it is actually possible.
     if !s.startup_check_done {
         s.startup_check_done = true;
-        if !headless {
+        // A picker answers one app and ends: no update offer, no default prompt.
+        if !headless && s.pick.is_none() {
+            std::thread::spawn(defaultmanager::ensure_dialogs);
             if s.update_check_startup {
                 start_update_check(s, true);
             }
@@ -3184,9 +3219,9 @@ fn init() -> App {
     // folder to open, or LYRE_RUNE_PATH for development. With neither, the window
     // opens on Quick Access rather than on whatever folder the process happened
     // to start in, which for an installed copy is its own install folder.
-    let requested = std::env::var("LYRE_RUNE_PATH")
-        .map(PathBuf::from)
-        .ok()
+    let requested = picker::request()
+        .map(|request| picker::start_folder(request, home_dir().as_deref()))
+        .or_else(|| std::env::var("LYRE_RUNE_PATH").map(PathBuf::from).ok())
         .or_else(|| defaultmanager::startup_path().map(PathBuf::from));
     let start_quick_access = requested.is_none();
     let root = match requested {
@@ -3363,6 +3398,7 @@ fn init() -> App {
         rect_filter: Live::new([0.0; 4]),
         rect_more: Live::new([0.0; 4]),
         rect_window: Live::new([0.0; 4]),
+        rect_pick_type: Live::new([0.0; 4]),
         laid_out_window: std::cell::Cell::new([0.0; 4]),
         pending_reveal_path: None,
         keep_order: false,
@@ -3383,6 +3419,7 @@ fn init() -> App {
         volumes_rx: None,
         tabs: Vec::new(),
         active_tab: 0,
+        pick: picker::request().map(Pick::new),
     };
     load_prefs(&mut app);
     if start_quick_access {
@@ -4550,6 +4587,7 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
         .child(address_row(s, p))
         .child(command_bar(s, p))
         .child(body(s, p))
+        .child(picker_bar(s, p))
         .child(status_bar(s, p))
         .child(scroll_thumb(s, p))
         .child(drag_overlay(s, p))
@@ -5476,6 +5514,24 @@ fn menu_overlay(s: &App, p: Paint) -> El {
                                 },
                             ),
                         );
+                        h += MENU_ROW_H;
+                    }
+                }
+                DropMenu::PickType => {
+                    let filters = picker::request().map(|request| request.filters.clone()).unwrap_or_default();
+                    let showing = s.pick.as_ref().map(|pick| pick.filter);
+                    for (index, filter) in filters.into_iter().enumerate() {
+                        let label = if filter.name.trim().is_empty() { filter.spec.clone() } else { format!("{} ({})", filter.name, filter.spec) };
+                        let leading = (showing == Some(index)).then_some(Ico::Check);
+                        rows.push(menu_item(p, &label, leading, None, false).on_press(move |s: &mut App| {
+                            if let Some(pick) = s.pick.as_mut() {
+                                pick.filter = index;
+                                pick.confirm = None;
+                            }
+                            s.marquee_rects.borrow_mut().clear();
+                            refresh_visible(s);
+                            s.menu = None;
+                        }));
                         h += MENU_ROW_H;
                     }
                 }
@@ -7377,6 +7433,7 @@ fn press_dialog_button(s: &mut App, button: DialogButton) {
         }
         DialogButton::MakeDefault => {
             match defaultmanager::make_default() {
+                Ok(state) if state.dialogs => s.notice = "Lyre now opens folders and other apps' Open and Save dialogs".into(),
                 Ok(_) => s.notice = "Lyre now opens folders".into(),
                 Err(e) => s.notice = e,
             }
@@ -7644,7 +7701,11 @@ fn dialog_overlay(s: &App, p: Paint) -> El {
             base()
                 .child(text("Open folders with Lyre?").font(TILE_TEXT).color(p.text))
                 .child(
-                    text("Lyre can open folders instead of your current file manager. This changes a few per-user settings and can be undone at any time from the More menu.")
+                    text(if cfg!(windows) {
+                        "Lyre can open folders instead of your current file manager, and show other apps' Open and Save dialogs. This changes a few per-user settings and can be undone at any time from the More menu."
+                    } else {
+                        "Lyre can open folders instead of your current file manager. This changes a few per-user settings and can be undone at any time from the More menu."
+                    })
                         .font(UI_TEXT)
                         .color(p.secondary)
                         .w_full()
@@ -8349,6 +8410,11 @@ fn is_selected(s: &App, ei: usize) -> bool {
 /// The status-bar detail Explorer shows beside the count: one item's size, or
 /// the number selected and their total.
 fn update_selection_detail(s: &mut App) {
+    describe_selection(s);
+    pick_sync_name(s);
+}
+
+fn describe_selection(s: &mut App) {
     // A selection can outlive the row it named, when a refresh lands between the
     // press and this: only indices still in the underlying list are counted.
     // The visible-row count is not the right bound — with a filter active it
@@ -10257,6 +10323,10 @@ fn open_path(s: &mut App, path: &str, is_dir: bool) {
         go(s, PathBuf::from(path));
         return;
     }
+    // A picker answers with the file instead of opening it.
+    if s.pick.is_some() && shortcut::folder_target(path).is_none() {
+        return pick_file(s, PathBuf::from(path));
+    }
     // A shortcut to a folder opens that folder here. Handing it to the shell
     // asks whichever program opens folders to open it, and that is Lyre, so a
     // second window appeared on the folder instead of this one showing it.
@@ -10276,6 +10346,272 @@ fn open_path(s: &mut App, path: &str, is_dir: bool) {
     if let Err(err) = shell::open_default(path) {
         s.notice = err;
     }
+}
+
+/// Whether the focused row (or the first selected one) is a folder.
+fn focused_is_dir(s: &App) -> bool {
+    let Some(i) = s.focused.or_else(|| s.selected.first().copied()) else { return false };
+    let len = if s.searching { s.search_hits.len() } else { s.entries.len() };
+    i < len && entry_by_index(s, i).is_dir
+}
+
+/// The selected entries as (is a folder, path), within the current list.
+fn selected_items(s: &App) -> Vec<(bool, PathBuf)> {
+    let len = if s.searching { s.search_hits.len() } else { s.entries.len() };
+    s.selected
+        .iter()
+        .copied()
+        .filter(|&i| i < len)
+        .map(|i| {
+            let e = entry_by_index(s, i);
+            (e.is_dir, PathBuf::from(&e.path))
+        })
+        .collect()
+}
+
+/// A picker lists only what the app can take: folders, and the files of the
+/// type showing.
+fn pick_shows(s: &App, e: &Entry) -> bool {
+    match (&s.pick, picker::request()) {
+        (Some(pick), Some(request)) => picker::shows(request, pick.filter, &e.name, e.is_dir),
+        _ => true,
+    }
+}
+
+/// The folder a typed name is relative to: the one on screen, when it is one.
+fn pick_folder(s: &App) -> Option<PathBuf> {
+    matches!(s.view, View::Files | View::Gallery).then(|| s.root.clone())
+}
+
+/// A file opened (double-click, Enter) while picking: that file is the answer,
+/// after the same checks as the OK button.
+fn pick_file(s: &mut App, path: PathBuf) {
+    let Some(pick) = s.pick.as_mut() else { return };
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    pick.name = TextEdit::new(name.clone());
+    pick.from_selection = Some((name, vec![path]));
+    pick_submit(s);
+}
+
+/// The selection writes the file name box, as Explorer's dialog does: every
+/// selected file in an Open dialog that takes several, else the first.
+fn pick_sync_name(s: &mut App) {
+    let Some(request) = picker::request() else { return };
+    if request.mode == picker::Mode::Folder {
+        return;
+    }
+    let mut files: Vec<PathBuf> = selected_items(s).into_iter().filter(|(is_dir, _)| !is_dir).map(|(_, path)| path).collect();
+    if files.is_empty() {
+        return;
+    }
+    if request.mode == picker::Mode::Save || !request.multi {
+        files.truncate(1);
+    }
+    let names: Vec<String> = files.iter().map(|path| path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()).collect();
+    let text = picker::join_names(&names);
+    let Some(pick) = s.pick.as_mut() else { return };
+    let focused = pick.name.focused;
+    pick.name = TextEdit::new(text.clone());
+    pick.name.focused = focused;
+    pick.from_selection = Some((text, files));
+    pick.confirm = None;
+}
+
+/// OK: answer the app with what the box and the selection name, or go into a
+/// folder that was typed or selected.
+fn pick_submit(s: &mut App) {
+    let (Some(request), Some(pick)) = (picker::request(), s.pick.as_ref()) else { return };
+    let filter = pick.filter;
+    let text = pick.name.text.trim().to_string();
+    let from_selection = pick.from_selection.clone().filter(|(written, _)| *written == text).map(|(_, paths)| paths);
+    let confirm = pick.confirm.clone();
+    let folder = pick_folder(s);
+    let selected = selected_items(s);
+    let typed: Vec<PathBuf> = from_selection.unwrap_or_else(|| {
+        picker::split_names(&text)
+            .iter()
+            .filter_map(|name| match &folder {
+                Some(folder) => Some(picker::resolve(folder, name)),
+                None => Some(PathBuf::from(name)).filter(|path| path.is_absolute()),
+            })
+            .collect()
+    });
+    let enter = |s: &mut App, dir: PathBuf| {
+        if let Some(pick) = s.pick.as_mut() {
+            pick.name = TextEdit::new(String::new());
+            pick.from_selection = None;
+            pick.confirm = None;
+        }
+        go(s, dir);
+    };
+    match request.mode {
+        picker::Mode::Folder => {
+            let chosen = match selected.as_slice() {
+                [(true, dir)] => Some(dir.clone()),
+                _ => folder,
+            };
+            match chosen {
+                Some(dir) => picker::accept(vec![dir], filter),
+                None => s.notice = "Open a folder to select it".into(),
+            }
+        }
+        picker::Mode::Open => {
+            let takes_folders = !request.folder_label.is_empty();
+            if typed.is_empty() {
+                match selected.as_slice() {
+                    [(true, dir)] if takes_folders => picker::accept(vec![dir.clone()], filter),
+                    [(true, dir)] => enter(s, dir.clone()),
+                    _ => s.notice = "Choose a file".into(),
+                }
+                return;
+            }
+            if let [only] = typed.as_slice()
+                && only.is_dir()
+            {
+                if takes_folders {
+                    picker::accept(vec![only.clone()], filter);
+                }
+                return enter(s, only.clone());
+            }
+            if let Some(missing) = typed.iter().find(|path| !path.is_file()) {
+                s.notice = format!("{} was not found", missing.display());
+                return;
+            }
+            if typed.len() > 1 && !request.multi {
+                s.notice = "Choose one file".into();
+                return;
+            }
+            picker::accept(typed, filter);
+        }
+        picker::Mode::Save => {
+            let Some(path) = typed.into_iter().next() else {
+                s.notice = if text.is_empty() { "Type a file name".into() } else { "Open a folder to save in".into() };
+                return;
+            };
+            if path.is_dir() {
+                return enter(s, path);
+            }
+            let path = picker::with_extension(request, filter, path);
+            if !path.parent().is_some_and(Path::is_dir) {
+                s.notice = format!("{} does not exist", path.parent().unwrap_or(&path).display());
+                return;
+            }
+            if path.is_dir() {
+                return enter(s, path);
+            }
+            if path.exists() && request.overwrite_prompt && confirm.as_ref() != Some(&path) {
+                if let Some(pick) = s.pick.as_mut() {
+                    pick.confirm = Some(path);
+                }
+                return;
+            }
+            picker::accept(vec![path], filter);
+        }
+    }
+}
+
+/// The picker bar above the status bar: the name box, the file types, and the
+/// buttons that answer the app. Empty in an ordinary window.
+fn picker_bar(s: &App, p: Paint) -> El {
+    let (Some(pick), Some(request)) = (&s.pick, picker::request()) else {
+        return el().key("pick-none");
+    };
+    let bar = row()
+        .key("pick-bar")
+        .w_full()
+        .h(52.0)
+        .fill(p.status)
+        .px(12.0)
+        .gap(8.0)
+        .items_center();
+    if let Some(path) = &pick.confirm {
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        return bar
+            .child(text(format!("{name} already exists. Replace it?")).font(UI_TEXT).color(p.text).grow(1.0).truncate())
+            .child(dialog_button(p, "Replace", true, false).key("pick-replace").on_press(|s: &mut App| pick_submit(s)))
+            .child(dialog_button(p, "No", false, false).key("pick-keep").on_press(|s: &mut App| {
+                if let Some(pick) = s.pick.as_mut() {
+                    pick.confirm = None;
+                }
+            }));
+    }
+    let field = if request.mode == picker::Mode::Folder {
+        let shown = match selected_items(s).as_slice() {
+            [(true, dir)] => dir.to_string_lossy().into_owned(),
+            _ => pick_folder(s).map(|dir| dir.to_string_lossy().into_owned()).unwrap_or_default(),
+        };
+        row()
+            .key("pick-folder")
+            .grow(1.0)
+            .min_w(0.0)
+            .h(FIELD_H)
+            .px(10.0)
+            .items_center()
+            .child(text(shown).font(UI_TEXT).color(p.secondary).truncate())
+    } else {
+        row()
+            .key("pick-name-field")
+            .grow(1.0)
+            .min_w(0.0)
+            .h(FIELD_H)
+            .radius(4.0)
+            .fill(p.field)
+            .border(p.hair, p.field_line)
+            .px(10.0)
+            .items_center()
+            .child(
+                text_input(&pick.name, UI_TEXT)
+                    .key("pick-name")
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .single_line()
+                    .color(p.text)
+                    .placeholder(if request.mode == picker::Mode::Save { "File name" } else { "Choose or type a file name" }, p.tertiary)
+                    .on_edit(|s: &mut App| &mut s.pick.as_mut().expect("picking").name)
+                    .on_submit(|s: &mut App, _tx: &mut Tx| pick_submit(s)),
+            )
+    };
+    let label = match request.mode {
+        picker::Mode::Folder => "Folder:",
+        _ => "File name:",
+    };
+    let mut bar = bar.child(text(label).font(UI_TEXT).color(p.secondary)).child(field);
+    if request.mode != picker::Mode::Folder
+        && let Some(filter) = request.filters.get(pick.filter)
+    {
+        let caption = if filter.name.trim().is_empty() { filter.spec.clone() } else { filter.name.clone() };
+        bar = bar.child(
+            row()
+                .key("pick-type")
+                .w(220.0)
+                .h(FIELD_H)
+                .radius(4.0)
+                .fill(p.field)
+                .border(p.hair, p.field_line)
+                .hover(p.hover)
+                .px(10.0)
+                .gap(6.0)
+                .items_center()
+                .drawn_rect_into(&s.rect_pick_type)
+                .child(text(caption).font(UI_TEXT).color(p.text).grow(1.0).truncate())
+                .child(ico(p, Ico::ChevronDown, 10.0, p.secondary))
+                .help("File type")
+                .on_press(|s: &mut App| {
+                    let r = s.rect_pick_type.get();
+                    open_drop(s, DropMenu::PickType, r);
+                }),
+        );
+    }
+    bar.child(
+        text("Use Windows' dialog")
+            .key("pick-windows")
+            .font(CAPTION)
+            .color(p.tertiary)
+            .help("Show Windows' own dialog for this pick")
+            .on_press(|_: &mut App| picker::use_windows_dialog()),
+    )
+    .child(dialog_button(p, &picker::ok_label(request), true, false).key("pick-ok").on_press(|s: &mut App| pick_submit(s)))
+    .child(dialog_button(p, "Cancel", false, false).key("pick-cancel").on_press(|_: &mut App| picker::cancel()))
 }
 
 /// Open a Home Recent row, which is always a file.
@@ -10439,6 +10775,16 @@ fn handle_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         return true;
     }
+    if s.pick.as_ref().is_some_and(|pick| pick.name.focused) {
+        match ev.key {
+            Key::Escape => picker::cancel(),
+            Key::Enter => {
+                pick_submit(s);
+                return true;
+            }
+            _ => return false,
+        }
+    }
     if s.search_edit.focused {
         return false;
     }
@@ -10458,6 +10804,9 @@ fn handle_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         if !s.selected.is_empty() {
             clear_selection(s);
             return true;
+        }
+        if s.pick.is_some() {
+            picker::cancel();
         }
         return false;
     }
@@ -10604,7 +10953,12 @@ fn handle_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
             true
         }
         Key::Enter => {
-            open_selected(s);
+            // A picker confirms what is selected; a folder still opens.
+            if s.pick.is_some() && !focused_is_dir(s) {
+                pick_submit(s);
+            } else {
+                open_selected(s);
+            }
             true
         }
         Key::Backspace => {
@@ -12300,9 +12654,26 @@ fn timing(label: &str, since: std::time::Instant) {
 fn main() {
     let start = *PROCESS_START.get_or_init(std::time::Instant::now);
     record_panics();
+    // The uninstaller's way to give folders and the Open and Save dialogs back
+    // to whatever had them before.
+    if std::env::args().any(|arg| arg == "--restore-default") {
+        if let Err(err) = defaultmanager::restore() {
+            eprintln!("lyre: {err}");
+        }
+        return;
+    }
+    // Another app's Open or Save dialog: this window answers it and ends.
+    let picking = match picker::launch() {
+        picker::Launch::Normal => false,
+        picker::Launch::Picking => true,
+        picker::Launch::Failed(err) => {
+            eprintln!("lyre: {err}");
+            std::process::exit(1);
+        }
+    };
     // A launch the shell meant for Explorer itself (a /select reveal, a shell
     // namespace) is handed back rather than opened as a folder.
-    if defaultmanager::forward_unhostable_launch() {
+    if !picking && defaultmanager::forward_unhostable_launch() {
         return;
     }
     // Before any window opens, so the first frame already shows the favorites
@@ -12580,7 +12951,7 @@ fn main() {
     // One window, no system frame. The tab strip is the titlebar now, so the
     // drawn minimize/maximize/close controls and window_drag own that job;
     // leaving decorations on would stack a second, native bar above it.
-    run_windows(|displays| {
+    run_windows(move |displays| {
         // Open at the size the window was last left at, clamped to the screen it
         // will actually open on so a size remembered from a larger display still
         // fits, and never below the window's own minimum.
@@ -12629,9 +13000,15 @@ fn main() {
         let window = window.on_created(move |handle| {
             frame::install(&handle);
             frame::apply_backdrop_to(&handle, startup_backdrop, startup_dark);
+            if picking && let Some(hwnd) = frame::hwnd() {
+                picker::attach_window(hwnd);
+            }
         });
         [window.boxed()]
     });
+    // Closed without an answer (the title bar's close, Alt+F4): the app is told
+    // the pick was cancelled rather than left to show its fallback.
+    picker::cancel_if_unanswered();
 }
 
 #[cfg(all(test, target_os = "windows"))]

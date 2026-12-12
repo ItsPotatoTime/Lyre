@@ -27,6 +27,8 @@ pub struct ManagerState {
     pub desktop_file: Option<String>,
     /// Whether the change can be undone from here.
     pub restore_supported: bool,
+    /// Whether other apps' Open and Save dialogs open in Lyre too (Windows).
+    pub dialogs: bool,
 }
 
 #[cfg(target_os = "linux")]
@@ -87,6 +89,7 @@ mod linux {
             unsupported: None,
             desktop_file: desktop_file.map(|path| path.to_string_lossy().into_owned()),
             restore_supported: true,
+            dialogs: false,
         }
     }
 
@@ -154,6 +157,15 @@ mod platform {
         (r"Software\Classes\Folder\shell", "open"),
         (r"Software\Classes\Drive\shell", "open"),
     ];
+
+    /// Windows' FileOpenDialog and FileSaveDialog classes. A per-user server for
+    /// them wins over the machine's, which is how other apps' Open and Save
+    /// dialogs reach Lyre; the DLL wraps Windows' own dialog and falls back to it.
+    const DIALOG_KEYS: [&str; 2] = [
+        r"Software\Classes\CLSID\{DC1C5A9C-E88A-4dde-A5A1-60F82A20AEF7}\InprocServer32",
+        r"Software\Classes\CLSID\{C0B4E2F3-BA21-4773-8DBA-335EC946EB8B}\InprocServer32",
+    ];
+    const DIALOG_DLL: &str = "lyre_dialog.dll";
 
     const LEGACY_PROG_ID: &str = r"Software\Classes\Lyre.Open";
     const LEGACY_VERB: &str = "Lyre.Open";
@@ -319,9 +331,9 @@ mod platform {
         std::fs::write(&path, text).map_err(|err| format!("Could not write {}: {err}", path.display()))
     }
 
-    fn wanted(exe: &str) -> Vec<(String, Option<String>, RegValue)> {
+    fn wanted(exe: &str, dialog: Option<&str>) -> Vec<(String, Option<String>, RegValue)> {
         let command = RegValue::string(handler_command(exe));
-        let mut values = Vec::with_capacity(COMMAND_KEYS.len() * 2 + VERB_KEYS.len());
+        let mut values = Vec::with_capacity(COMMAND_KEYS.len() * 2 + VERB_KEYS.len() + DIALOG_KEYS.len() * 2);
         for key in COMMAND_KEYS {
             values.push((key.to_string(), None, command.clone()));
             values.push((key.to_string(), Some("DelegateExecute".to_string()), RegValue::string("")));
@@ -329,7 +341,49 @@ mod platform {
         for (key, verb) in VERB_KEYS {
             values.push((key.to_string(), None, RegValue::string(verb)));
         }
+        if let Some(dll) = dialog {
+            for key in DIALOG_KEYS {
+                values.push((key.to_string(), None, RegValue::string(dll)));
+                values.push((key.to_string(), Some("ThreadingModel".to_string()), RegValue::string("Apartment")));
+            }
+        }
         values
+    }
+
+    /// Where the registered copy of the dialog DLL lives. Other apps load the
+    /// registered file and keep it open, so it is a copy per version under
+    /// %LOCALAPPDATA% rather than the one beside the executable, which an
+    /// update has to be able to replace.
+    fn dialog_copy() -> PathBuf {
+        backup_path().with_file_name("dialog").join(env!("CARGO_PKG_VERSION")).join(DIALOG_DLL)
+    }
+
+    /// Copies the dialog DLL beside this executable to its registered place and
+    /// names this executable beside it. None when this build has no DLL.
+    fn install_dialog(exe: &str) -> Option<String> {
+        let source = PathBuf::from(exe).with_file_name(DIALOG_DLL);
+        if !source.is_file() {
+            return None;
+        }
+        let target = dialog_copy();
+        let dir = target.parent()?;
+        std::fs::create_dir_all(dir).ok()?;
+        let same = |a: &std::path::Path, b: &std::path::Path| match (std::fs::read(a), std::fs::read(b)) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => false,
+        };
+        // An app may hold the copy open, in which case it cannot be replaced and
+        // is kept: it asks the executable named below either way.
+        if !same(&source, &target) && std::fs::copy(&source, &target).is_err() && !target.is_file() {
+            return None;
+        }
+        std::fs::write(dir.join(lyre_dialog::EXE_SIDECAR), exe).ok()?;
+        Some(target.to_string_lossy().into_owned())
+    }
+
+    fn dialogs_ours() -> bool {
+        let ours = dialog_copy().to_string_lossy().into_owned();
+        DIALOG_KEYS.iter().all(|key| read_value(key, None).map(|value| value.text.eq_ignore_ascii_case(&ours)).unwrap_or(false))
     }
 
     fn previous_value(path: &str, name: Option<&str>) -> Option<RegValue> {
@@ -348,6 +402,7 @@ mod platform {
             unsupported: None,
             desktop_file: None,
             restore_supported: true,
+            dialogs: installed && dialogs_ours(),
         }
     }
 
@@ -361,7 +416,8 @@ mod platform {
     pub fn make_default() -> Result<ManagerState, String> {
         let exe = std::env::current_exe().map_err(|err| format!("Could not locate this application: {err}"))?;
         let exe = exe.to_string_lossy().into_owned();
-        let values = wanted(&exe);
+        let dialog = install_dialog(&exe);
+        let values = wanted(&exe, dialog.as_deref());
         let mut backup = load_backup().unwrap_or_default();
         for (path, name, owned) in &values {
             match backup.entries.iter_mut().find(|entry| &entry.path == path && entry.name == *name) {
@@ -386,7 +442,7 @@ mod platform {
         let entries = match load_backup() {
             Some(backup) if !backup.entries.is_empty() => backup.entries,
             _ => match std::env::current_exe() {
-                Ok(exe) => wanted(&exe.to_string_lossy())
+                Ok(exe) => wanted(&exe.to_string_lossy(), Some(&dialog_copy().to_string_lossy()))
                     .into_iter()
                     .map(|(path, name, owned)| Entry { path, name, owned, before: None })
                     .collect(),
@@ -409,6 +465,32 @@ mod platform {
         clear_legacy();
         let _ = std::fs::remove_file(backup_path());
         Ok(state())
+    }
+
+    /// While Lyre is the folder handler, keeps the Open and Save dialogs
+    /// registered: a handler set before the dialogs existed gains them, and an
+    /// update moves them to this version's copy. Dialogs another program has
+    /// taken over since are left alone, as `restore` leaves them.
+    pub fn ensure_dialogs() {
+        if !state().is_default {
+            return;
+        }
+        let Ok(exe) = std::env::current_exe() else { return };
+        let exe = exe.to_string_lossy().into_owned();
+        let Some(dll) = PathBuf::from(&exe).with_file_name(DIALOG_DLL).is_file().then(dialog_copy) else { return };
+        let dll = dll.to_string_lossy().into_owned();
+        let backup = load_backup().unwrap_or_default();
+        let recorded: Vec<&Entry> = backup.entries.iter().filter(|entry| DIALOG_KEYS.contains(&entry.path.as_str()) && entry.name.is_none()).collect();
+        let stale = if recorded.is_empty() {
+            true
+        } else {
+            recorded.iter().any(|entry| {
+                entry.owned.text != dll && read_value(&entry.path, None).map(|value| value.text == entry.owned.text).unwrap_or(false)
+            })
+        };
+        if stale {
+            let _ = make_default();
+        }
     }
 
     #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -441,6 +523,35 @@ mod platform {
         delete_value(&command, None);
         remove_empty_key(&command);
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn the_dialog_classes_are_registered_only_with_a_dll() {
+            let exe = r"C:\Lyre\Lyre.exe";
+            let dll = r"C:\Users\someone\AppData\Local\Lyre\dialog\0.0.0\lyre_dialog.dll";
+            let without = wanted(exe, None);
+            assert!(without.iter().all(|(path, _, _)| !DIALOG_KEYS.contains(&path.as_str())));
+            let with = wanted(exe, Some(dll));
+            for key in DIALOG_KEYS {
+                let server = with.iter().find(|(path, name, _)| path == key && name.is_none()).expect("server value");
+                assert_eq!(server.2.text, dll);
+                let model = with.iter().find(|(path, name, _)| path == key && name.as_deref() == Some("ThreadingModel")).expect("threading model");
+                assert_eq!(model.2.text, "Apartment");
+            }
+            assert_eq!(with.len(), without.len() + DIALOG_KEYS.len() * 2, "the folder values are unchanged");
+        }
+
+        #[test]
+        fn the_registered_copy_is_per_version_beside_the_backup() {
+            let copy = dialog_copy();
+            assert_eq!(copy.file_name().and_then(|n| n.to_str()), Some(DIALOG_DLL));
+            assert_eq!(copy.parent().and_then(|d| d.file_name()).and_then(|n| n.to_str()), Some(env!("CARGO_PKG_VERSION")));
+            assert_eq!(copy.parent().and_then(|d| d.parent()), Some(backup_path().with_file_name("dialog").as_path()));
+        }
+    }
 }
 
 #[cfg(all(unix, not(target_os = "linux")))]
@@ -458,6 +569,7 @@ mod platform {
             ),
             desktop_file: None,
             restore_supported: false,
+            dialogs: false,
         }
     }
 
@@ -489,6 +601,13 @@ pub fn is_current_handler() -> bool {
     {
         false
     }
+}
+
+/// Keeps other apps' Open and Save dialogs pointed at this version while Lyre
+/// is the folder handler. Only Windows has such dialogs to take.
+pub fn ensure_dialogs() {
+    #[cfg(windows)]
+    platform::ensure_dialogs();
 }
 
 /// The folder this process was asked to open, if it was launched with one.

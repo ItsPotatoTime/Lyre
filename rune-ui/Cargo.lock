@@ -1143,10 +1143,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
+name = "lyre-dialog"
+version = "0.3.8"
+dependencies = [
+ "embed-resource",
+ "serde",
+ "serde_json",
+ "windows",
+ "windows-core",
+]
+
+[[package]]
 name = "lyre-rune"
 version = "0.3.8"
 dependencies = [
  "embed-resource",
+ "lyre-dialog",
  "minisign-verify",
  "nucleo-matcher",
  "rune",

@@ -101,6 +101,76 @@ desktop at logon. That is not a risk worth taking for one hotkey.
 
 No route at all: Finder is the shell and offers nothing equivalent.
 
+## Being other apps' Open and Save dialog
+
+### Windows
+
+Programs that show a file dialog ask COM for Windows' `FileOpenDialog`
+(`{DC1C5A9C-E88A-4dde-A5A1-60F82A20AEF7}`) or `FileSaveDialog`
+(`{C0B4E2F3-BA21-4773-8DBA-335EC946EB8B}`). A server registered for those
+classes under `HKCU\Software\Classes\CLSID` wins over the machine's, for that
+user and without administrator rights, so "Make default" registers
+`lyre_dialog.dll` there alongside the folder verbs, and "Stop opening folders
+with Lyre" puts back whatever was there before (another file manager's dialog,
+or nothing). The previous values go into the same `folder-handler.json` backup.
+
+Other programs load the registered DLL and keep it open, so it is a copy per
+version under `%LOCALAPPDATA%\Lyre\dialog\<version>\`, with `lyre-exe.txt` beside
+it naming the executable to start. An update can then replace the installed
+files, and the next start of Lyre moves the registration to the new copy. A
+handler made default before this feature existed gains the dialogs the same way.
+
+Each dialog object the DLL hands out wraps Windows' own, taken straight from
+`comdlg32.dll`: every call the program makes is recorded and passed on. `Show`
+starts `Lyre.exe --pick <pipe>` and sends the request (mode, title, file types,
+start folder, file name) over a named pipe that only that executable may answer.
+The program's window is disabled and its messages keep flowing while the picker
+is open. The picker is the normal window with a bar along the bottom: a file name
+box, the file types, OK and Cancel, and "Use Windows' dialog" to show the system
+dialog for this one pick. Opening a file answers with it; Enter or OK answers
+with the name typed or the selection. A Save adds the extension of the type
+showing and asks before replacing a file when the program asked for that. A
+default start folder gives way to the folder last picked in for that program, as
+Windows' dialog remembers it.
+
+Windows' own dialog is shown instead, already set up as the program asked, when:
+
+- the program adds its own controls to the dialog (`IFileDialogCustomize`);
+- Lyre cannot be started, does not answer, or closes the pipe without answering;
+- the program is part of the shell (`explorer.exe` and its hosts), one of the
+  programs known to need the real object (`PickerHost.exe`, SolidWorks,
+  Windows Terminal), or a process with a known hooking agent loaded;
+- the program is listed, one name per line, in
+  `%LOCALAPPDATA%\Lyre\dialog-windows-apps.txt`, or runs with
+  `LYRE_WINDOWS_DIALOG=1` in its environment.
+
+`%LOCALAPPDATA%\Lyre\dialog.log` says, per dialog, which program asked and how
+it read the answer. `LYRE_DIALOG_TRACE=1` adds every call. If the DLL is removed
+without "Stop opening folders with Lyre" or the uninstaller, programs fail to
+open their dialogs. Starting Lyre and choosing "Stop opening folders with Lyre"
+fixes it, and so does this command:
+
+```powershell
+Remove-Item -Recurse "HKCU:\Software\Classes\CLSID\{DC1C5A9C-E88A-4dde-A5A1-60F82A20AEF7}", "HKCU:\Software\Classes\CLSID\{C0B4E2F3-BA21-4773-8DBA-335EC946EB8B}"
+```
+
+The limits: the registration covers 64-bit programs only, because 32-bit ones
+read a separate registry view and would need a 32-bit DLL. Programs running as
+administrator ignore per-user classes and always get Windows' dialog. Programs
+that still use the older `GetOpenFileName` API may get Windows' dialog too,
+because that API does not have to go through these classes.
+
+The DLL is adapted from [rustyfiles](https://github.com/gelenmedya/rustyfiles)'
+`rf-dialog` crate under the MIT license (`rune-ui/dialog/LICENSE-rustyfiles`),
+including the fixes it found for WPF, Qt, Firefox, .NET and print drivers.
+
+### Linux and macOS
+
+Not provided. Linux programs ask the desktop portal
+(`org.freedesktop.portal.FileChooser`) for a file chooser, and replacing it means
+a portal backend running as a D-Bus service. macOS draws its panels inside the
+asking program and offers no replacement.
+
 ## Open with
 
 **Linux** is open. The MIME type comes from `xdg-mime`, the candidates come from

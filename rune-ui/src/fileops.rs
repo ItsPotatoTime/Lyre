@@ -684,6 +684,17 @@ fn remove_item_progress(
     cancel: &AtomicBool,
     report: &mut dyn FnMut(u64),
 ) -> Result<(), String> {
+    remove_tree(path, cancel, report, false)
+}
+
+/// Remove one item and everything under it. `inside` says the folder holding
+/// it is being removed too, which makes that folder fair to unlock.
+fn remove_tree(
+    path: &Path,
+    cancel: &AtomicBool,
+    report: &mut dyn FnMut(u64),
+    inside: bool,
+) -> Result<(), String> {
     if cancel.load(Ordering::Relaxed) {
         return Err("Cancelled".into());
     }
@@ -699,20 +710,75 @@ fn remove_item_progress(
     #[cfg(not(windows))]
     let folder_link = false;
     if folder_link {
-        return fs::remove_dir(path).map_err(|e| format!("{}: {e}", path.display()));
+        return remove_unlocking(path, inside, || fs::remove_dir(path));
     }
     if meta.is_dir() {
         let entries = fs::read_dir(path).map_err(|e| format!("{}: {e}", path.display()))?;
         for item in entries {
             let entry = item.map_err(|e| format!("{}: {e}", path.display()))?;
-            remove_item_progress(&entry.path(), cancel, report)?;
+            remove_tree(&entry.path(), cancel, report, true)?;
         }
-        fs::remove_dir(path).map_err(|e| format!("{}: {e}", path.display()))
+        remove_unlocking(path, inside, || fs::remove_dir(path))
     } else {
         let size = if meta.file_type().is_symlink() { 0 } else { meta.len() };
-        fs::remove_file(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        remove_unlocking(path, inside, || fs::remove_file(path))?;
         report(size);
         Ok(())
+    }
+}
+
+/// Run one removal, and when the system refuses it for a read-only mark, lift
+/// the mark and try once more. A confirmed permanent delete goes through such
+/// items the way Explorer and `rm -rf` do: a folder holding read-only files
+/// (a git checkout's objects, a package cache) used to stop part way and stay
+/// half deleted.
+fn remove_unlocking(
+    path: &Path,
+    inside: bool,
+    remove: impl Fn() -> std::io::Result<()>,
+) -> Result<(), String> {
+    match remove() {
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && lift_read_only(path, inside) => {
+            remove()
+        }
+        done => done,
+    }
+    .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Lift what makes `path` read-only for a delete; true when something changed.
+/// On Windows the mark sits on the item itself. On Unix it is the folder
+/// holding the item that must be writable, and that folder is only touched
+/// when it is going too (`inside`), never one the person is keeping.
+fn lift_read_only(path: &Path, inside: bool) -> bool {
+    #[cfg(windows)]
+    {
+        let _ = inside;
+        let Ok(meta) = fs::symlink_metadata(path) else { return false };
+        let mut perms = meta.permissions();
+        if meta.file_type().is_symlink() || !perms.readonly() {
+            return false;
+        }
+        // On Windows this clears only the read-only attribute; the Unix world-writable concern does not apply.
+        #[allow(clippy::permissions_set_readonly_false)]
+        perms.set_readonly(false);
+        fs::set_permissions(path, perms).is_ok()
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let Some(parent) = path.parent().filter(|_| inside) else { return false };
+        let Ok(meta) = fs::symlink_metadata(parent) else { return false };
+        let mode = meta.permissions().mode();
+        if !meta.is_dir() || mode & 0o200 != 0 {
+            return false;
+        }
+        fs::set_permissions(parent, fs::Permissions::from_mode(mode | 0o700)).is_ok()
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = (path, inside);
+        false
     }
 }
 
@@ -1850,23 +1916,50 @@ pub fn bin_restore(item: &BinItem) -> Result<(), String> {
 }
 
 /// Delete one bin item forever. This bypasses the trash on purpose.
+///
+/// The record goes last, and only once the content is gone, so an item that
+/// could not be removed stays listed and can be tried again. A record whose
+/// content is already gone is dropped too: it used to fail on the missing
+/// content, keep the record, and sit in the bin forever.
 pub fn bin_delete_forever(item: &BinItem) -> Result<(), String> {
-    remove_item(&item.content)?;
-    let _ = remove_item(&item.info);
+    for path in [&item.content, &item.info] {
+        if fs::symlink_metadata(path).is_ok() {
+            remove_item(path)?;
+        }
+    }
     Ok(())
 }
 
-pub fn bin_empty() -> Result<(), String> {
-    let mut first = None;
-    for item in bin_list() {
-        if let Err(e) = bin_delete_forever(&item) && first.is_none() {
-            first = Some(e);
+/// Delete bin items forever, reporting progress. Each item is its own record,
+/// so one that fails does not stop the rest: the count says how many went and
+/// the error names the first that did not.
+pub fn bin_purge<F: FnMut(Progress) -> bool>(
+    items: &[BinItem],
+    cancel: &AtomicBool,
+    mut emit: F,
+) -> Deleted {
+    let total = items.len();
+    let total_bytes = items.iter().fold(0u64, |sum, item| sum.saturating_add(item.size));
+    let mut done_bytes = 0u64;
+    let mut count = 0usize;
+    let mut error = None;
+    for (i, item) in items.iter().enumerate() {
+        let name = name_of(&item.original);
+        if cancel.load(Ordering::Relaxed)
+            || !emit(Progress { done: i, total, name: name.clone(), done_bytes, total_bytes })
+        {
+            break;
         }
+        match bin_delete_forever(item) {
+            Ok(()) => count += 1,
+            Err(e) => {
+                error.get_or_insert(e);
+            }
+        }
+        done_bytes = done_bytes.saturating_add(item.size);
+        emit(Progress { done: i + 1, total, name, done_bytes, total_bytes });
     }
-    match first {
-        None => Ok(()),
-        Some(e) => Err(e),
-    }
+    Deleted { count, trashed: Vec::new(), error }
 }
 
 #[cfg(test)]
@@ -1920,6 +2013,78 @@ mod tests {
         // Something that is not a record says so rather than guessing.
         assert!(parse_i(&[0u8; 4]).is_none());
         assert!(parse_i(&record(9, r"C:\x", 0)).is_none());
+    }
+
+    /// A bin item as the bin holds it: the content and the record naming it.
+    fn bin_item(dir: &Path, name: &str) -> BinItem {
+        let content = dir.join(format!("content-{name}"));
+        let info = dir.join(format!("record-{name}"));
+        fs::write(&info, b"record").unwrap();
+        BinItem {
+            original: dir.join(name),
+            when: std::time::SystemTime::now(),
+            content,
+            info,
+            size: 0,
+            is_dir: false,
+        }
+    }
+
+    /// The reported bug: items stayed in the bin after Delete permanently. A
+    /// record whose content was already gone failed on the content and kept
+    /// the record, so the item could never leave.
+    #[test]
+    fn a_bin_record_without_content_is_deleted() {
+        let dir = scratch("bin-orphan");
+        let item = bin_item(&dir, "orphan.txt");
+        bin_delete_forever(&item).expect("a record with nothing behind it goes");
+        assert!(!item.info.exists(), "the record is gone, so the item leaves the bin");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A deleted folder holding read-only files (a git checkout's objects) has
+    /// to go in full when deleted forever, not stop part way.
+    #[test]
+    fn a_bin_folder_holding_read_only_files_is_deleted() {
+        let dir = scratch("bin-readonly");
+        let item = bin_item(&dir, "repo");
+        let inner = item.content.join("objects");
+        fs::create_dir_all(&inner).unwrap();
+        let file = inner.join("pack");
+        fs::write(&file, b"x").unwrap();
+        let mut perms = fs::metadata(&file).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&file, perms).unwrap();
+        let mut perms = fs::metadata(&inner).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&inner, perms).unwrap();
+
+        bin_delete_forever(&item).expect("the read-only folder is deleted");
+        assert!(!item.content.exists(), "the content is gone");
+        assert!(!item.info.exists(), "and so is its record");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Emptying the bin goes through every item and counts what went.
+    #[test]
+    fn purging_the_bin_deletes_every_item() {
+        let dir = scratch("bin-purge");
+        let items: Vec<BinItem> = ["a.txt", "b.txt", "c.txt"]
+            .iter()
+            .map(|name| {
+                let item = bin_item(&dir, name);
+                fs::write(&item.content, b"x").unwrap();
+                item
+            })
+            .collect();
+        let cancel = AtomicBool::new(false);
+        let purged = bin_purge(&items, &cancel, noop);
+        assert!(purged.error.is_none());
+        assert_eq!(purged.count, 3);
+        for item in &items {
+            assert!(!item.content.exists() && !item.info.exists());
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// The reported wish: a delete can be taken back. This goes through the real

@@ -2379,7 +2379,11 @@ fn poll(s: &mut App, _t: f64, tx: &mut Tx) -> bool {
             s.bin_cache = Some((Instant::now(), items.clone()));
             apply_bin_items(s, items);
             s.bin_rx = None;
-            s.notice = "Recycle Bin".into();
+            // A delete's outcome is put up while the bin reloads behind it; the
+            // reload answering must not wipe out what the delete said.
+            if s.notice == BIN_READING {
+                s.notice = "Recycle Bin".into();
+            }
             changed = true;
         } else {
             tx.wake_after(std::time::Duration::from_millis(30));
@@ -2744,6 +2748,8 @@ fn open_recycle_bin(s: &mut App) {
     spawn_bin_scan(s);
 }
 
+const BIN_READING: &str = "Reading the Recycle Bin…";
+
 /// Read the bin's records off the UI thread. A full bin holds thousands of
 /// items; doing this on the window thread froze it for seconds.
 fn spawn_bin_scan(s: &mut App) {
@@ -2760,7 +2766,7 @@ fn spawn_bin_scan(s: &mut App) {
     clear_selection(s);
     s.marquee_rects.borrow_mut().clear();
     s.count = 0;
-    s.notice = "Reading the Recycle Bin…".into();
+    s.notice = BIN_READING.into();
     let (tx, rx) = std::sync::mpsc::channel();
     s.bin_rx = Some(rx);
     let waker = s.waker.clone();
@@ -5132,12 +5138,7 @@ fn command_bar(s: &App, p: Paint) -> El {
                         return;
                     }
                     s.bin_confirm = false;
-                    match fileops::bin_empty() {
-                        Ok(()) => s.notice = "Recycle Bin emptied".into(),
-                        Err(e) => s.notice = e,
-                    }
-                    s.bin_cache = None;
-                    spawn_bin_scan(s);
+                    start_bin_purge(s, None);
                 }),
         );
     }
@@ -7268,21 +7269,11 @@ fn press_dialog_button(s: &mut App, button: DialogButton) {
             }
             Some(Dialog::BinDelete { .. }) => {
                 let Some(Dialog::BinDelete { item }) = s.dialog.take() else { return };
-                match fileops::bin_delete_forever(&item) {
-                    Ok(()) => s.notice = "Deleted permanently".into(),
-                    Err(e) => s.notice = e,
-                }
-                s.bin_cache = None;
-                spawn_bin_scan(s);
+                start_bin_purge(s, Some(vec![item]));
             }
             Some(Dialog::BinEmpty) => {
                 s.dialog = None;
-                match fileops::bin_empty() {
-                    Ok(()) => s.notice = "Recycle Bin emptied".into(),
-                    Err(e) => s.notice = e,
-                }
-                s.bin_cache = None;
-                spawn_bin_scan(s);
+                start_bin_purge(s, None);
             }
             Some(Dialog::Rename { .. }) => commit_rename(s),
             Some(Dialog::NewFolder { .. }) => commit_new_folder(s),
@@ -9797,6 +9788,45 @@ fn start_delete(s: &mut App, mode: fileops::DeleteMode, paths: Vec<PathBuf>) {
     });
 }
 
+/// Delete Recycle Bin items forever on a worker, `None` meaning everything in
+/// the bin. This ran on the window thread, so a full bin, or one holding a
+/// large folder, froze the window until it was done.
+fn start_bin_purge(s: &mut App, items: Option<Vec<fileops::BinItem>>) {
+    if s.op_rx.is_some() {
+        s.notice = "Wait for the current operation to finish".into();
+        return;
+    }
+    use std::sync::atomic::Ordering;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let worker_cancel = cancel.clone();
+    s.op_rx = Some(rx);
+    s.op_cancel = Some(cancel);
+    s.op_cut_paths = None;
+    s.transfer = Some(Transfer::new("Deleting", items.as_ref().map_or(0, Vec::len)));
+    std::thread::spawn(move || {
+        let items = items.unwrap_or_else(fileops::bin_list);
+        let progress_tx = tx.clone();
+        let emit = |p: fileops::Progress| {
+            let _ = progress_tx.send(OpMsg::Progress(p));
+            !worker_cancel.load(Ordering::Relaxed)
+        };
+        let purged = fileops::bin_purge(&items, &worker_cancel, emit);
+        let outcome = match purged.error {
+            None => Ok(purged.count),
+            Some(e) => {
+                let left = items.len() - purged.count;
+                Err(format!(
+                    "Deleted {} of {}, {left} could not be deleted: {e}",
+                    purged.count,
+                    items.len()
+                ))
+            }
+        };
+        let _ = tx.send(OpMsg::Done { outcome, undo: None });
+    });
+}
+
 /// Paste the clipboard into the current folder, asking about conflicts first.
 fn begin_paste(s: &mut App) {
     let Some((sources, mode)) = s.clipboard.clone() else {
@@ -10051,6 +10081,9 @@ fn drain_op(s: &mut App) -> bool {
         if s.view == View::Files {
             let root = s.root.clone();
             set_location(s, root);
+        } else if s.view == View::RecycleBin {
+            s.bin_cache = None;
+            spawn_bin_scan(s);
         }
         if let Some(outcome) = outcome {
             s.notice = outcome;
@@ -15644,6 +15677,51 @@ mod bugfix_tests {
         .unwrap();
         assert!(drain_op(&mut s));
         assert_eq!(s.clipboard, Some((vec![b], fileops::Mode::Cut)));
+    }
+
+    /// The reported freeze: Delete permanently in the bin ran on the window
+    /// thread. It now runs as an operation, and what it said survives the bin
+    /// reloading behind it.
+    #[test]
+    fn deleting_from_the_bin_runs_off_the_window_and_keeps_its_outcome() {
+        let mut s = init();
+        s.view = View::RecycleBin;
+        let dir = std::env::temp_dir().join(format!("lyre-bin-dialog-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let item = fileops::BinItem {
+            original: dir.join("gone.txt"),
+            content: dir.join("content"),
+            info: dir.join("record"),
+            when: std::time::SystemTime::now(),
+            size: 1,
+            is_dir: false,
+        };
+        std::fs::write(&item.content, b"x").unwrap();
+        std::fs::write(&item.info, b"x").unwrap();
+        open_dialog(&mut s, Dialog::BinDelete { item: item.clone() });
+        press_dialog_button(&mut s, DialogButton::Confirm);
+        assert!(s.dialog.is_none());
+        assert!(s.op_rx.is_some(), "the delete runs on a worker");
+        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        while s.op_rx.is_some() && Instant::now() < deadline {
+            drain_op(&mut s);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(s.op_rx.is_none(), "the delete finished");
+        assert!(!item.content.exists() && !item.info.exists());
+        assert_eq!(s.notice, "Deleted 1 item");
+
+        // The reload answering keeps the outcome on screen.
+        let (tx, rx) = std::sync::mpsc::channel();
+        s.bin_rx = Some(rx);
+        tx.send(Vec::new()).unwrap();
+        let mut rt = rune::Runtime::new(init(), view, (800.0, 600.0), rune::Env::new(true, 1.0));
+        rt.update(|_, tx| {
+            poll(&mut s, 0.0, tx);
+        });
+        assert_eq!(s.notice, "Deleted 1 item");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

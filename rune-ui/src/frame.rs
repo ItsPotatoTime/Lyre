@@ -446,11 +446,32 @@ mod imp {
                         core::mem::size_of::<u32>() as u32,
                     );
                     SetWindowSubclass(hwnd, subclass, 1, 0);
+                    refresh_frame(hwnd);
                     apply_icon(hwnd);
                     clamp_to_work_area(hwnd);
                 }
             }
         });
+    }
+
+    /// Have Windows ask winit for the window's frame again.
+    ///
+    /// winit makes every window with a caption and drops it for a borderless
+    /// one in `WM_NCCALCSIZE`, but `CreateWindowExW` asks that before winit can
+    /// answer, so the caption stays until the frame is next recomputed. Stock
+    /// winit did that when it showed the window; Rune's patched winit skips that
+    /// rewrite to save time, which left a native title bar above the tab strip.
+    unsafe fn refresh_frame(hwnd: isize) {
+        const SWP_NOSIZE: u32 = 0x0001;
+        const SWP_NOMOVE: u32 = 0x0002;
+        const SWP_NOZORDER: u32 = 0x0004;
+        const SWP_NOACTIVATE: u32 = 0x0010;
+        const SWP_FRAMECHANGED: u32 = 0x0020;
+        const SWP_NOOWNERZORDER: u32 = 0x0200;
+        let flags = SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+        unsafe {
+            SetWindowPos(hwnd, 0, 0, 0, 0, 0, flags);
+        }
     }
 
     /// Keep a newly created window completely inside its monitor's work area so
@@ -595,6 +616,103 @@ mod imp {
                 apply_backdrop_hwnd(win.hwnd.get(), backdrop, dark);
             }
         });
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        const WM_NCCALCSIZE: u32 = 0x0083;
+        const WS_OVERLAPPEDWINDOW: u32 = 0x00CF_0000;
+
+        #[repr(C)]
+        struct WndClass {
+            style: u32,
+            proc: unsafe extern "system" fn(isize, u32, usize, isize) -> isize,
+            cls_extra: i32,
+            wnd_extra: i32,
+            instance: *mut core::ffi::c_void,
+            icon: isize,
+            cursor: isize,
+            background: isize,
+            menu_name: *const u16,
+            class_name: *const u16,
+        }
+
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn RegisterClassW(class: *const WndClass) -> u16;
+            #[allow(clippy::too_many_arguments)]
+            fn CreateWindowExW(
+                ex_style: u32,
+                class_name: *const u16,
+                title: *const u16,
+                style: u32,
+                x: i32,
+                y: i32,
+                width: i32,
+                height: i32,
+                parent: isize,
+                menu: isize,
+                instance: *mut core::ffi::c_void,
+                param: *mut core::ffi::c_void,
+            ) -> isize;
+            fn DefWindowProcW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> isize;
+            fn DestroyWindow(hwnd: isize) -> i32;
+        }
+
+        /// Answers `WM_NCCALCSIZE` the way winit does for a borderless window:
+        /// the whole window is client area, but only when Windows asks with
+        /// rects, which `CreateWindowExW` does not.
+        unsafe extern "system" fn borderless_proc(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> isize {
+            if msg == WM_NCCALCSIZE && wparam != 0 {
+                return 0;
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+
+        fn size(rect: &Rect) -> (i32, i32) {
+            (rect.right - rect.left, rect.bottom - rect.top)
+        }
+
+        #[test]
+        fn refresh_frame_drops_the_caption_of_a_borderless_window() {
+            let class_name: Vec<u16> = "LyreFrameRefreshTest\0".encode_utf16().collect();
+            let instance = unsafe { GetModuleHandleW(core::ptr::null()) };
+            let class = WndClass {
+                style: 0,
+                proc: borderless_proc,
+                cls_extra: 0,
+                wnd_extra: 0,
+                instance,
+                icon: 0,
+                cursor: 0,
+                background: 0,
+                menu_name: core::ptr::null(),
+                class_name: class_name.as_ptr(),
+            };
+            assert_ne!(unsafe { RegisterClassW(&class) }, 0);
+            // Never shown, so it takes no focus and draws nothing.
+            let hwnd = unsafe {
+                CreateWindowExW(0, class_name.as_ptr(), class_name.as_ptr(), WS_OVERLAPPEDWINDOW, 0, 0, 640, 480, 0, 0, instance, core::ptr::null_mut())
+            };
+            assert_ne!(hwnd, 0);
+            let mut window = Rect { left: 0, top: 0, right: 0, bottom: 0 };
+            let mut client = Rect { left: 0, top: 0, right: 0, bottom: 0 };
+            unsafe {
+                GetWindowRect(hwnd, &mut window);
+                GetClientRect(hwnd, &mut client);
+            }
+            assert!(size(&client).1 < size(&window).1, "a new window starts with its caption");
+
+            unsafe { refresh_frame(hwnd) };
+            unsafe {
+                GetWindowRect(hwnd, &mut window);
+                GetClientRect(hwnd, &mut client);
+                DestroyWindow(hwnd);
+            }
+            assert_eq!(size(&client), size(&window));
+        }
     }
 }
 

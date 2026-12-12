@@ -167,8 +167,8 @@ packages that Rune's windowing brings in.
 
 ```bash
 bun install
-bun dev:rune       # builds the crate and opens the window
-bun buildit --rune # release build for whichever OS is running it
+bun dev:rune       # builds the crate and opens the window (`bun dev` also works)
+bun buildit --rune # release build for whichever OS is running it (`bun buildit` also works)
 ```
 
 `bun buildit --rune` writes `rune-ui/target/release/lyre-rune`. The release

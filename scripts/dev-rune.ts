@@ -1,11 +1,9 @@
 #!/usr/bin/env bun
 /**
- * `bun dev:rune` — open the native Rune window.
+ * `bun dev:rune` (or `bun dev`) — open the native Rune window.
  *
- * `bun dev` starts the Tauri/React interface. This command starts the
- * experimental native crate on `feat/rune-native-ui` instead. Arguments after
- * the options are forwarded to the Rune binary, so headless verification works
- * through the same command:
+ * Arguments after the options are forwarded to the Rune binary, so headless
+ * verification works through the same command:
  *
  *   bun dev:rune
  *   bun dev:rune --release

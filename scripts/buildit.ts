@@ -18,7 +18,8 @@
  *    `build-script-build.exe` from a previous tree. `--clean` removes it.
  *
  * Usage:
- *   bun buildit                build for this OS, release
+ *   bun buildit                build for this OS, release (the Rune binary
+ *                              when the checkout has no src-tauri)
  *   bun buildit --rune         build the native Rune binary for this OS
  *   bun buildit --debug        debug build (faster, for testing the pipeline)
  *   bun buildit --clean        throw away the build cache first
@@ -172,7 +173,9 @@ function requireTool(command: string, hint: string) {
 // ---------------------------------------------------------------------------
 // Native Rune crate: one command on every OS, no Tauri or frontend involved.
 // ---------------------------------------------------------------------------
-if (flag("rune")) {
+// The Tauri application is gone from the tree, so without it plain
+// `bun buildit` builds the crate that ships instead of failing.
+if (flag("rune") || !existsSync(join(root, "src-tauri", "Cargo.toml"))) {
   stage(1, `Building lyre-rune for ${detected}${debug ? " (debug)" : " (release)"}`);
   if (!existsSync(join(root, "rune-ui", "Cargo.toml"))) {
     fail("rune-ui/Cargo.toml is missing; this checkout has no native crate.");

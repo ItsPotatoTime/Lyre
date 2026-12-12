@@ -9,6 +9,7 @@
     "dev": "bun run scripts/dev-rune.ts",
     "dev:rune": "bun run scripts/dev-rune.ts",
     "buildit": "bun run scripts/buildit.ts",
+    "try": "bun run scripts/buildit.ts --rune --debug && bun run scripts/dev-rune.ts",
     "tauri": "tauri"
   },
   "devDependencies": {

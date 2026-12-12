@@ -42,7 +42,9 @@ pub fn classify(name string, is_dir bool) Kind {
 		'xls', 'xlsx', 'csv', 'ods' { Kind.sheet }
 		'ppt', 'pptx', 'odp' { Kind.slides }
 		'rs', 'ts', 'tsx', 'js', 'jsx', 'py', 'go', 'c', 'h', 'cpp', 'json', 'toml', 'yml',
-		'yaml', 'css', 'html', 'md', 'sh', 'v' { Kind.code }
+		'yaml', 'css', 'html', 'md', 'sh', 'v' {
+			Kind.code
+		}
 		'txt', 'log', 'ini', 'cfg' { Kind.text }
 		'zip', '7z', 'rar', 'gz', 'tar', 'bz2', 'xz' { Kind.archive }
 		'exe', 'msi', 'appx', 'app', 'deb', 'rpm' { Kind.app }
@@ -279,13 +281,32 @@ fn draw_glyph(mut p opal.Painter, b opal.Bounds, name string, ink opal.Color) {
 			poly(mut p, b, [[2.0, 4.0], [22.0, 4.0], [22.0, 20.0], [2.0, 20.0]], opal.rgb(0x8b5cf6))
 			poly(mut p, b, [[10.0, 8.0], [18.0, 12.0], [10.0, 16.0]], opal.rgb(0xffffff))
 		}
+		'close' {
+			line(mut p, b, 5, 5, 19, 19, 1.5, ink)
+			line(mut p, b, 19, 5, 5, 19, 1.5, ink)
+		}
+		'min' {
+			line(mut p, b, 5, 12, 19, 12, 1.5, ink)
+		}
+		'max' {
+			pline(mut p, b, [[5.5, 5.5], [18.5, 5.5], [18.5, 18.5], [5.5, 18.5], [5.5, 5.5]],
+				1.5, ink)
+		}
 		else {}
 	}
 }
 
 // draw_kind paints the file glyphs: the original's page silhouette in
 // #f4f4f4 with a #c9c9c9 fold and a coloured mark per kind, and its yellow
-// folder (darker back panel, raised tab, lighter front).
+// folder (darker back panel, raised tab, lighter front). The marks keep
+// the original's metaphors and colours (rune-ui's page_glyph) but are
+// drawn larger and heavier than the original's 1.0 to 1.4 unit strokes:
+// at the listing's 16 px those strokes are sub-pixel and the marks
+// collapse into specks. In the original that glyph is only the fallback
+// behind real shell icons; here it carries every row, so it has to read
+// at 16 px on its own. Filled shapes are preferred over strokes, and the
+// image's mountains are two triangles because Opal fills polygons as a
+// triangle fan, which cannot do concave outlines.
 fn draw_kind(mut p opal.Painter, b opal.Bounds, k Kind) {
 	match k {
 		.folder {
@@ -302,7 +323,7 @@ fn draw_kind(mut p opal.Painter, b opal.Bounds, k Kind) {
 		}
 		.app {
 			rect(mut p, b, 3, 3, 18, 18, 4, opal.rgb(0x3b82c4))
-			circ(mut p, b, 12, 12, 4.5, opal.rgb(0xffffff))
+			circ(mut p, b, 12, 12, 5.0, opal.rgb(0xffffff))
 		}
 		else {
 			paper := opal.rgb(0xf4f4f4)
@@ -312,51 +333,55 @@ fn draw_kind(mut p opal.Painter, b opal.Bounds, k Kind) {
 			poly(mut p, b, [[14.0, 1.0], [14.0, 6.0], [19.0, 6.0]], opal.rgb(0xc9c9c9))
 			match k {
 				.pdf {
-					rect(mut p, b, 5, 14, 14, 6, 0, opal.rgb(0xd94848))
-					line(mut p, b, 7, 9, 15, 9, 1.2, grey)
-					line(mut p, b, 7, 11.5, 17, 11.5, 1.2, grey)
+					line(mut p, b, 7, 9, 15, 9, 1.6, grey)
+					line(mut p, b, 7, 11.3, 17, 11.3, 1.6, grey)
+					poly(mut p, b, [[5.0, 13.5], [19.0, 13.5], [19.0, 20.5], [5.0, 20.5]],
+						opal.rgb(0xd94848))
 				}
 				.code {
-					pline(mut p, b, [[10.0, 10.0], [7.5, 13.0], [10.0, 16.0]], 1.4,
+					pline(mut p, b, [[10.4, 9.3], [7.2, 13.0], [10.4, 16.7]], 2.1,
 						opal.rgb(0x2f6fd0))
-					pline(mut p, b, [[14.0, 10.0], [16.5, 13.0], [14.0, 16.0]], 1.4,
+					pline(mut p, b, [[13.6, 9.3], [16.8, 13.0], [13.6, 16.7]], 2.1,
 						opal.rgb(0x2f6fd0))
 				}
 				.sheet {
-					rect(mut p, b, 7, 9, 10, 9, 0, opal.rgb(0x1f8f4e))
-					line(mut p, b, 10.5, 9, 10.5, 18, 1.0, paper)
-					line(mut p, b, 14, 9, 14, 18, 1.0, paper)
-					line(mut p, b, 7, 12.5, 17, 12.5, 1.0, paper)
-					line(mut p, b, 7, 15.5, 17, 15.5, 1.0, paper)
+					rect(mut p, b, 6.5, 8.5, 11, 10.5, 0, opal.rgb(0x1f8f4e))
+					line(mut p, b, 10.2, 8.5, 10.2, 19, 1.4, paper)
+					line(mut p, b, 13.9, 8.5, 13.9, 19, 1.4, paper)
+					line(mut p, b, 6.5, 12, 17.5, 12, 1.4, paper)
+					line(mut p, b, 6.5, 15.5, 17.5, 15.5, 1.4, paper)
 				}
 				.slides {
-					circ(mut p, b, 12, 13, 4.5, opal.rgb(0xe0642a))
-					poly(mut p, b, [[12.0, 13.0], [12.0, 8.5], [16.5, 13.0]], paper)
+					circ(mut p, b, 12, 13.5, 5.2, opal.rgb(0xe0642a))
+					poly(mut p, b, [[12.0, 13.5], [12.0, 8.3], [17.2, 13.5]], paper)
 				}
 				.image {
-					circ(mut p, b, 9.5, 9.5, 1.6, opal.rgb(0xf0b232))
-					poly(mut p, b, [[6.0, 18.0], [10.5, 12.0], [14.0, 16.0], [16.0, 13.5],
-						[18.0, 18.0]], opal.rgb(0x2fa8e0))
+					circ(mut p, b, 9.3, 9.8, 2.1, opal.rgb(0xf0b232))
+					poly(mut p, b, [[6.0, 19.5], [11.0, 11.5], [15.0, 19.5]],
+						opal.rgb(0x2fa8e0))
+					poly(mut p, b, [[11.8, 19.5], [15.0, 13.2], [18.0, 19.5]],
+						opal.rgb(0x2fa8e0))
 				}
 				.video {
-					rect(mut p, b, 7, 9, 10, 9, 0, opal.rgb(0x3a3f4a))
-					poly(mut p, b, [[10.5, 11.0], [14.5, 13.5], [10.5, 16.0]], opal.rgb(0x8b5cf6))
+					rect(mut p, b, 6.5, 8.5, 11, 10.5, 1.2, opal.rgb(0x3a3f4a))
+					poly(mut p, b, [[10.4, 10.9], [15.2, 13.9], [10.4, 16.9]],
+						opal.rgb(0x8b5cf6))
 				}
 				.audio {
-					circ(mut p, b, 9, 16, 2.4, opal.rgb(0xe0518c))
-					line(mut p, b, 11.4, 16, 11.4, 8, 1.4, opal.rgb(0xe0518c))
-					line(mut p, b, 11.4, 8, 16, 9.5, 1.4, opal.rgb(0xe0518c))
+					circ(mut p, b, 9.2, 16.8, 2.9, opal.rgb(0xe0518c))
+					line(mut p, b, 12.1, 16.8, 12.1, 7.8, 2.0, opal.rgb(0xe0518c))
+					line(mut p, b, 12.1, 7.8, 16.8, 9.4, 2.0, opal.rgb(0xe0518c))
 				}
 				.document {
-					line(mut p, b, 7, 9, 17, 9, 1.2, opal.rgb(0x2f6fd0))
-					line(mut p, b, 7, 12, 17, 12, 1.2, grey)
-					line(mut p, b, 7, 15, 17, 15, 1.2, grey)
-					line(mut p, b, 7, 18, 13, 18, 1.2, grey)
+					line(mut p, b, 7, 9, 17, 9, 1.8, opal.rgb(0x2f6fd0))
+					line(mut p, b, 7, 12.2, 17, 12.2, 1.8, grey)
+					line(mut p, b, 7, 15.4, 17, 15.4, 1.8, grey)
+					line(mut p, b, 7, 18.6, 13, 18.6, 1.8, grey)
 				}
 				else {
-					line(mut p, b, 7, 9, 17, 9, 1.2, grey)
-					line(mut p, b, 7, 12, 17, 12, 1.2, grey)
-					line(mut p, b, 7, 15, 14, 15, 1.2, grey)
+					line(mut p, b, 7, 9.5, 17, 9.5, 1.8, grey)
+					line(mut p, b, 7, 13, 17, 13, 1.8, grey)
+					line(mut p, b, 7, 16.5, 14, 16.5, 1.8, grey)
 				}
 			}
 		}
@@ -367,7 +392,6 @@ fn draw_folder(mut p opal.Painter, b opal.Bounds) {
 	poly(mut p, b, [[1.0, 7.0], [1.0, 4.0], [8.5, 4.0], [10.5, 6.5], [23.0, 6.5], [23.0, 20.0],
 		[1.0, 20.0]], opal.rgb(0xd89427))
 	s := b.size.width / 24
-	front := opal.Bounds{opal.Point{b.origin.x, b.origin.y + 8.16 * s}, opal.Size{b.size.width,
-		13.9 * s}}
+	front := opal.Bounds{opal.Point{b.origin.x, b.origin.y + 8.16 * s}, opal.Size{b.size.width, 13.9 * s}}
 	p.fill_rounded_rect(front, 2.2 * s, opal.rgb(0xf5b942))
 }

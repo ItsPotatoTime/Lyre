@@ -6,7 +6,7 @@ description = "Experimental native Rune rendering of Lyre's Explorer shell"
 
 [dependencies]
 # Pre-release: pin a rev of dev, as Rune's README requires. dev is never rewritten.
-rune = { git = "https://github.com/anomalyco/rune", rev = "781e2b6d87cd5f32d6f4365956fad4baaf24ee50", default-features = false }
+rune = { git = "https://github.com/anomalyco/rune", rev = "c0f6d48d67726d8c78e0f5c8367b3c16a5bdad37", default-features = false }
 # The fuzzy matcher behind the old app's search (and Helix): scoring + match indices.
 nucleo-matcher = "0.3.1"
 # Default-manager backup + update manifest (de)serialization.
@@ -48,3 +48,13 @@ opt-level = 1
 
 [profile.dev.package."*"]
 opt-level = 2
+
+# Rune's own crates.io patches, at the same rev as `rune` above. Cargo does not
+# inherit a dependency's [patch], and Rune's fixes for a GPU lost across sleep
+# (a removed D3D12 device) live in its patched wgpu-hal.
+[patch.crates-io]
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "c0f6d48d67726d8c78e0f5c8367b3c16a5bdad37" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "c0f6d48d67726d8c78e0f5c8367b3c16a5bdad37" }
+winit = { git = "https://github.com/anomalyco/rune", rev = "c0f6d48d67726d8c78e0f5c8367b3c16a5bdad37" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "c0f6d48d67726d8c78e0f5c8367b3c16a5bdad37" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "c0f6d48d67726d8c78e0f5c8367b3c16a5bdad37" }

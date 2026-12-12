@@ -1103,6 +1103,8 @@ struct App {
     volumes: Vec<volumes::Volume>,
     volumes_selected: Option<usize>,
     volumes_at: Instant,
+    /// The volume read running on its worker thread, if one is.
+    volumes_rx: Option<std::sync::mpsc::Receiver<Vec<volumes::Volume>>>,
     /// Every open tab's saved state, and which one is showing. The showing
     /// tab's live state stays in the flat fields above; this holds the rest.
     tabs: Vec<Tab>,
@@ -2447,8 +2449,8 @@ fn poll(s: &mut App, _t: f64, tx: &mut Tx) -> bool {
     // This PC notices a stick plugged in while the window is open.
     if s.view == View::ThisPc && s.volumes_at.elapsed() >= std::time::Duration::from_secs(3) {
         refresh_volumes(s);
-        changed = true;
     }
+    changed |= drain_volumes(s);
     if s.search_edit.text != s.search_query {
         let q = s.search_edit.text.clone();
         if q.trim().is_empty() {
@@ -2895,12 +2897,60 @@ fn open_home(s: &mut App) {
     }
 }
 
-/// Read the attached volumes again, keeping the selected card when it is still
-/// there so a refresh does not drop the selection.
+/// Read the attached volumes again, on a worker thread.
+///
+/// A drive's label and free space are asked of the drive itself, and a network
+/// drive whose connection went away, most often across sleep, can take tens of
+/// seconds to answer. Read here, that froze the window every time This PC
+/// re-read its drives. Only one read runs at a time, so a drive that never
+/// answers cannot pile threads up; the answer lands through `drain_volumes`.
 fn refresh_volumes(s: &mut App) {
-    let selected = s.volumes_selected.and_then(|i| s.volumes.get(i)).map(|v| v.path.clone());
-    s.volumes = volumes::enumerate();
     s.volumes_at = Instant::now();
+    // Headless renders and tests have no event loop to wake, and read in place
+    // so what they draw is settled.
+    let Some(wake) = s.waker.clone().filter(|_| !is_headless()) else {
+        let found = volumes::enumerate();
+        apply_volumes(s, found);
+        return;
+    };
+    if s.volumes_rx.is_some() {
+        return;
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    s.volumes_rx = Some(rx);
+    std::thread::spawn(move || {
+        if tx.send(volumes::enumerate()).is_ok() {
+            wake();
+        }
+    });
+}
+
+/// Take the volume read's answer, if it has come; true to redraw.
+fn drain_volumes(s: &mut App) -> bool {
+    use std::sync::mpsc::TryRecvError;
+
+    let Some(rx) = &s.volumes_rx else {
+        return false;
+    };
+    match rx.try_recv() {
+        Ok(found) => {
+            s.volumes_rx = None;
+            apply_volumes(s, found);
+            true
+        }
+        Err(TryRecvError::Empty) => false,
+        Err(TryRecvError::Disconnected) => {
+            s.volumes_rx = None;
+            false
+        }
+    }
+}
+
+/// Show a fresh volume list, keeping the selected card when it is still there so
+/// a refresh does not drop the selection.
+fn apply_volumes(s: &mut App, found: Vec<volumes::Volume>) {
+    let selected = s.volumes_selected.and_then(|i| s.volumes.get(i)).map(|v| v.path.clone());
+    s.volumes = found;
     s.volumes_selected = selected.and_then(|path| s.volumes.iter().position(|v| v.path == path));
     if s.view == View::ThisPc {
         s.count = s.volumes.len();
@@ -3324,6 +3374,7 @@ fn init() -> App {
         volumes: Vec::new(),
         volumes_selected: None,
         volumes_at: Instant::now(),
+        volumes_rx: None,
         tabs: Vec::new(),
         active_tab: 0,
     };
@@ -8750,7 +8801,7 @@ fn row_drag(s: &mut App, rect_i: usize, ei: usize, d: &mut rune::Drag, tx: &mut 
                 if cfg!(target_os = "macos") {
                     return;
                 }
-                s.volumes = volumes::enumerate();
+                refresh_volumes(s);
                 s.marquee = None;
                 s.drag = Some(DragState {
                     paths,
@@ -13638,6 +13689,38 @@ mod tests {
         assert!(s.search_hits.is_empty(), "and its hits are gone");
         assert!(s.drag.is_none(), "a drag aimed at the leaving tab does not survive");
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// This PC reads its drives off the UI thread, since a network drive that
+    /// went away across sleep can take tens of seconds to answer. A read still
+    /// running is not started again, and its answer keeps the selected card.
+    #[test]
+    fn volumes_are_read_off_the_ui_thread_one_read_at_a_time() {
+        let vol = |path: &str| volumes::Volume {
+            path: PathBuf::from(path),
+            label: String::new(),
+            kind: volumes::VolumeKind::Fixed,
+            free: 0,
+            total: 0,
+        };
+        let mut s = init();
+        s.waker = Some(std::sync::Arc::new(|| {}));
+        s.view = View::ThisPc;
+        s.volumes = vec![vol("D")];
+        s.volumes_selected = Some(0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        s.volumes_rx = Some(rx);
+        refresh_volumes(&mut s);
+        assert_eq!(s.volumes.len(), 1, "a read in flight is not done again in place");
+        assert!(!drain_volumes(&mut s), "nothing has answered yet");
+        tx.send(vec![vol("C"), vol("D")]).unwrap();
+        assert!(drain_volumes(&mut s), "the read started before is the one that lands");
+        assert!(s.volumes_rx.is_none());
+        assert_eq!(s.volumes.len(), 2);
+        assert_eq!(s.volumes_selected, Some(1), "the selected card follows its drive");
+        assert_eq!(s.count, 2);
+        refresh_volumes(&mut s);
+        assert!(s.volumes_rx.is_some(), "with an event loop to wake, a read runs on a worker");
     }
 
     /// One volume moves, across volumes copies, and Shift inverts whichever

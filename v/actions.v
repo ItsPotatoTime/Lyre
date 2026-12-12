@@ -20,9 +20,9 @@ mut:
 	query         string
 	path_text     string
 	preview_on    bool = true // the details pane, toggled from the command bar
-	vol_open      bool // the This PC rail group is expanded
+	vol_open      bool   // the This PC rail group is expanded
 	hover         string // id of the control or row under the pointer
-	mode          int // 0 normal, 1 rename, 2 new folder, 3 paste conflict, 4 address edit
+	mode          int    // 0 normal, 1 rename, 2 new folder, 3 paste conflict, 4 address edit
 	edit_text     string
 	edit_target   string
 	clip          []string
@@ -32,6 +32,11 @@ mut:
 	conflict_dst  string // folder the head of the paste queue is headed to
 	last_tap_path string
 	last_tap_ms   i64
+	menu          string // '' or the open command-bar menu: new, sort, view, filter, more
+	filter        int    // 0 all, 1 folders, 2 documents, 3 images, 4 video, 5 audio, 6 archives, 7 code
+	show_ext      bool = true // file name extensions, from the View menu
+	compact       bool // compact rows, from the View menu
+	nav_open      bool = true // the navigation rail, from the View menu
 }
 
 // visible_entries computes what the listing shows right now: the current
@@ -52,7 +57,26 @@ fn visible_entries(st &AppState) []fsmodel.Entry {
 		else { fsmodel.SortKey.name }
 	}
 	fsmodel.sort_entries(mut entries, key, st.sort_asc)
+	if st.filter != 0 {
+		entries = entries.filter(filter_match(st.filter, it))
+	}
 	return entries
+}
+
+// filter_match is the Filter menu's predicate, kind for kind the same
+// table the Rust build's Filter::matches uses.
+fn filter_match(f int, e fsmodel.Entry) bool {
+	k := classify(e.name, e.is_dir)
+	return match f {
+		1 { e.is_dir }
+		2 { k in [.pdf, .document, .sheet, .slides, .text] }
+		3 { k == .image }
+		4 { k == .video }
+		5 { k == .audio }
+		6 { k == .archive }
+		7 { k in [.code, .app] }
+		else { true }
+	}
 }
 
 fn focused_entry(st &AppState, entries []fsmodel.Entry) ?fsmodel.Entry {

@@ -33,6 +33,17 @@ fn ext_of(name string) string {
 	return name[idx + 1..].to_lower()
 }
 
+// strip_ext removes the extension for display when the View menu's File
+// name extensions option is off. Dotfiles and extensionless names are
+// returned unchanged.
+pub fn strip_ext(name string) string {
+	idx := name.last_index('.') or { return name }
+	if idx <= 0 {
+		return name
+	}
+	return name[..idx]
+}
+
 // list_dir reads one directory. Entries whose metadata cannot be read are
 // skipped rather than failing the whole listing: a folder with one broken
 // symlink in it still opens.

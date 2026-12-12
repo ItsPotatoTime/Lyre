@@ -95,3 +95,11 @@ fn test_search_names() {
 	assert deep[0].path.ends_with('target.md')
 	assert search_names(root, 'zzz', false, 100).len == 0
 }
+
+fn test_strip_ext() {
+	assert strip_ext('notes.txt') == 'notes'
+	assert strip_ext('archive.tar.gz') == 'archive.tar'
+	assert strip_ext('README') == 'README'
+	assert strip_ext('.gitignore') == '.gitignore'
+	assert strip_ext('a.') == 'a'
+}

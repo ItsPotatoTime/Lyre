@@ -358,6 +358,9 @@ struct Walk {
     /// Directories queued or being read. Zero means the walk is finished, which
     /// is what lets a worker with an empty queue know to stop rather than spin.
     pending: std::sync::atomic::AtomicUsize,
+    /// Wakes workers waiting on an empty queue: more was queued, the walk
+    /// finished, or it was cancelled. Paired with `queue`.
+    ready: std::sync::Condvar,
     cancel: AtomicBool,
     scanned: std::sync::atomic::AtomicUsize,
     matched: std::sync::atomic::AtomicUsize,
@@ -452,6 +455,7 @@ fn walk<F: FnMut(Event) -> bool>(
     let shared = std::sync::Arc::new(Walk {
         queue: std::sync::Mutex::new(seed),
         pending: AtomicUsize::new(1),
+        ready: std::sync::Condvar::new(),
         cancel: AtomicBool::new(false),
         scanned: AtomicUsize::new(scanned_so_far),
         matched: AtomicUsize::new(matched_so_far),
@@ -493,8 +497,18 @@ fn walk<F: FnMut(Event) -> bool>(
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
-    for handle in handles {
-        let _ = handle.join();
+    if shared.cancel.load(Ordering::Relaxed) {
+        // A worker can be stuck inside a read of a network path that died
+        // (during sleep, say), and joining it would hold this search open
+        // until the redirector gives up. The others see the flag and leave;
+        // a stuck one finishes on its own and only touches its own copy of
+        // `shared`, so it is let go rather than waited for.
+        shared.ready.notify_all();
+    } else {
+        // The channel closed, so every worker has already returned.
+        for handle in handles {
+            let _ = handle.join();
+        }
     }
     // Keep the names for the next query, unless this walk stopped short: a short
     // index would answer later queries with missing results rather than slow ones.
@@ -531,21 +545,11 @@ fn work(
         if shared.cancel.load(Ordering::Relaxed) {
             break;
         }
-        let next = {
-            let mut queue = shared.queue.lock().unwrap_or_else(|e| e.into_inner());
-            queue.pop_front()
-        };
-        let Some((dir, depth)) = next else {
-            if shared.pending.load(Ordering::Relaxed) == 0 {
-                break;
-            }
-            // Another worker is still reading a directory it took; it may yet
-            // add more, so wait rather than finish early.
-            std::thread::yield_now();
-            continue;
+        let Some((dir, depth)) = next_dir(shared) else {
+            break;
         };
         let Ok(read) = fs::read_dir(&dir) else {
-            shared.pending.fetch_sub(1, Ordering::Relaxed);
+            finish_dir(shared);
             continue;
         };
         let dir_index = {
@@ -650,14 +654,52 @@ fn work(
             let mut queue = shared.queue.lock().unwrap_or_else(|e| e.into_inner());
             queue.extend(subdirs);
             shared.pending.fetch_add(added, Ordering::Relaxed);
+            drop(queue);
+            shared.ready.notify_all();
         }
-        shared.pending.fetch_sub(1, Ordering::Relaxed);
+        finish_dir(shared);
     }
     if !scratch.batch.is_empty() {
         let _ = tx.send(scratch.batch);
     }
     if !scratch.cached.is_empty() {
         flush_cached(shared, &mut scratch.cached);
+    }
+}
+
+/// The next directory to read, waiting while another worker may still queue
+/// more. None once the walk is finished or cancelled. The wait blocks on
+/// `ready` rather than spinning: a worker stuck reading a dead network path
+/// would otherwise keep every other worker at full CPU until it returned.
+fn next_dir(shared: &Walk) -> Option<(PathBuf, usize)> {
+    let mut queue = shared.queue.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        if shared.cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        if let Some(next) = queue.pop_front() {
+            return Some(next);
+        }
+        if shared.pending.load(Ordering::Relaxed) == 0 {
+            return None;
+        }
+        // The timeout only bounds how late a cancel is noticed; every other
+        // change notifies.
+        queue = shared
+            .ready
+            .wait_timeout(queue, std::time::Duration::from_millis(50))
+            .unwrap_or_else(|e| e.into_inner())
+            .0;
+    }
+}
+
+/// One directory is done. The last one wakes the waiting workers so they stop.
+fn finish_dir(shared: &Walk) {
+    if shared.pending.fetch_sub(1, Ordering::Relaxed) == 1 {
+        // Taking the lock orders this after any worker's check of `pending`,
+        // so none can miss the wake and sleep through the end of the walk.
+        drop(shared.queue.lock().unwrap_or_else(|e| e.into_inner()));
+        shared.ready.notify_all();
     }
 }
 
@@ -1009,6 +1051,68 @@ mod speed_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn idle_walk() -> std::sync::Arc<Walk> {
+        use std::sync::atomic::AtomicUsize;
+        // One directory outstanding with another worker, nothing queued: the
+        // state a worker sees while a peer is stuck reading a dead path.
+        std::sync::Arc::new(Walk {
+            queue: std::sync::Mutex::new(VecDeque::new()),
+            pending: AtomicUsize::new(1),
+            ready: std::sync::Condvar::new(),
+            cancel: AtomicBool::new(false),
+            scanned: AtomicUsize::new(0),
+            matched: AtomicUsize::new(0),
+            accepted: AtomicUsize::new(0),
+            cut: AtomicBool::new(false),
+            dirs: std::sync::Mutex::new(Vec::new()),
+            names: std::sync::Mutex::new(Vec::new()),
+            overflow: AtomicBool::new(false),
+        })
+    }
+
+    #[test]
+    fn an_idle_worker_waits_for_queued_work_and_stops_when_the_walk_ends() {
+        let shared = idle_walk();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = shared.clone();
+        std::thread::spawn(move || {
+            while let Some((dir, _)) = next_dir(&worker) {
+                let _ = tx.send(dir);
+                finish_dir(&worker);
+            }
+        });
+        let quiet = std::time::Duration::from_millis(150);
+        assert!(rx.recv_timeout(quiet).is_err(), "nothing queued yet");
+        {
+            let mut queue = shared.queue.lock().unwrap();
+            queue.push_back((PathBuf::from("queued"), 1));
+            shared.pending.fetch_add(1, Ordering::Relaxed);
+        }
+        shared.ready.notify_all();
+        let got = rx.recv_timeout(std::time::Duration::from_secs(5)).expect("queued work is picked up");
+        assert_eq!(got, PathBuf::from("queued"));
+        // The peer finishes its directory: the walk is over, and the worker
+        // must leave rather than wait on.
+        finish_dir(&shared);
+        assert!(matches!(
+            rx.recv_timeout(std::time::Duration::from_secs(5)),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+        ));
+    }
+
+    #[test]
+    fn a_cancel_releases_a_worker_waiting_on_a_stuck_peer() {
+        let shared = idle_walk();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = shared.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(next_dir(&worker).is_none());
+        });
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        shared.cancel.store(true, Ordering::Relaxed);
+        assert!(rx.recv_timeout(std::time::Duration::from_secs(5)).expect("the worker leaves"));
+    }
 
     #[test]
     fn visibility_follows_the_folder_on_screen() {

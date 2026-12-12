@@ -433,6 +433,18 @@ pub mod win {
         out
     }
 
+    /// One reference fewer: what is left, and whether this call took the last
+    /// one. A release past zero leaves the count at zero rather than wrapping
+    /// it (an overflow panic inside a COM callback aborts the process), and
+    /// never reports a second free.
+    fn drop_ref(refs: &AtomicUsize) -> (u32, bool) {
+        match refs.try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1)) {
+            Ok(1) => (0, true),
+            Ok(before) => ((before - 1) as u32, false),
+            Err(_) => (0, false),
+        }
+    }
+
     #[repr(C)]
     struct Target {
         // COM reads the vtable pointer at offset zero; the refcount follows.
@@ -504,8 +516,8 @@ pub mod win {
             if std::env::var_os("LYRE_TRACE").is_some() {
                 eprintln!("[drop] Release");
             }
-            let left = (*this).refs.fetch_sub(1, Ordering::Relaxed) as u32 - 1;
-            if left == 0 {
+            let (left, free) = drop_ref(&(*this).refs);
+            if free {
                 drop(Box::from_raw(this));
             }
             left
@@ -1193,6 +1205,15 @@ pub mod win {
     #[cfg(test)]
     mod com_tests {
         use super::*;
+
+        #[test]
+        fn a_release_past_zero_neither_wraps_nor_frees_twice() {
+            let refs = AtomicUsize::new(2);
+            assert_eq!(drop_ref(&refs), (1, false));
+            assert_eq!(drop_ref(&refs), (0, true));
+            assert_eq!(drop_ref(&refs), (0, false));
+            assert_eq!(refs.load(Ordering::Relaxed), 0);
+        }
 
         /// OLE calls through the pointer at offset zero; a refcount there is an
         /// access violation the moment RegisterDragDrop addrefs the target.

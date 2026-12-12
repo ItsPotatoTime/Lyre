@@ -284,12 +284,25 @@ mod win {
     }
 
     /// Windows wants an apartment before any of this.
+    ///
+    /// Once per thread: every successful CoInitializeEx, S_FALSE included,
+    /// takes a reference that needs its own CoUninitialize, so calling it on
+    /// each right-click piled up references nothing released. The one kept
+    /// here lasts as long as the thread, which is how long the handler
+    /// objects it serves may live.
     fn ensure_com() {
+        thread_local! {
+            static READY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        }
+        if READY.get() {
+            return;
+        }
         // SAFETY: a plain COM initialisation; RPC_E_CHANGED_MODE means another
         // apartment already owns this thread, which is fine.
         unsafe {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         }
+        READY.set(true);
     }
 
     /// The handler instance, initialised with the files it is being asked about.

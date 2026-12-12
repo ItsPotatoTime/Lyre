@@ -13,6 +13,7 @@
 
 use serde::Deserialize;
 use std::collections::HashMap;
+use std::time::Duration;
 
 const ENDPOINT: &str = "https://github.com/ItsPotatoTime/Lyre/releases/latest/download/latest.json";
 /// The project's minisign public key (base64 of the key file), from the old
@@ -64,9 +65,29 @@ fn platform_key() -> &'static str {
     { "darwin-aarch64" }
 }
 
+// ureq waits forever by default. A connection left half-open by sleep or a
+// network change never errors and never completes, so the update worker would
+// never report back and the busy state would never clear.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// The longest the server may go quiet, the download included: a large
+/// installer on a slow link is fine as long as bytes keep arriving.
+const READ_TIMEOUT: Duration = Duration::from_secs(30);
+/// The manifest is a few hundred bytes; a check that runs past this has failed.
+const CHECK_TIMEOUT: Duration = Duration::from_secs(60);
+
+fn agent(connect: Duration, read: Duration, overall: Option<Duration>) -> ureq::Agent {
+    let builder = ureq::AgentBuilder::new().timeout_connect(connect).timeout_read(read);
+    match overall {
+        Some(limit) => builder.timeout(limit),
+        None => builder,
+    }
+    .build()
+}
+
 /// Is there a newer build on the release page?
 pub fn check() -> Result<Option<Offer>, String> {
-    let body = ureq::get(ENDPOINT)
+    let body = agent(CONNECT_TIMEOUT, READ_TIMEOUT, Some(CHECK_TIMEOUT))
+        .get(ENDPOINT)
         .call()
         .map_err(|e| format!("Could not reach the release page: {e}"))?
         .into_string()
@@ -100,7 +121,8 @@ pub fn download_and_install<F: FnMut(UpdateEvent)>(offer: &Offer, mut on_event: 
         return Err("This copy was installed by a package manager, so it updates through that rather than here.".into());
     }
 
-    let response = ureq::get(&offer.url)
+    let response = agent(CONNECT_TIMEOUT, READ_TIMEOUT, None)
+        .get(&offer.url)
         .call()
         .map_err(|e| format!("Could not download the update: {e}"))?;
     let total: Option<u64> = response.header("Content-Length").and_then(|v| v.parse().ok());
@@ -323,6 +345,25 @@ fn base64_decode(input: &str) -> Result<Vec<u8>, ()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_server_that_goes_silent_fails_instead_of_hanging() {
+        // Accepts the connection and never answers, like a socket that went
+        // half-dead while the machine slept.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let url = format!("http://{}/latest.json", listener.local_addr().expect("addr"));
+        let hold = std::thread::spawn(move || listener.accept().map(|(socket, _)| socket));
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let read = Duration::from_millis(200);
+            let _ = tx.send(agent(read, read, None).get(&url).call().is_err());
+        });
+        let failed = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the request must give up on a silent server");
+        assert!(failed);
+        drop(hold);
+    }
 
     #[test]
     fn base64_round_trips_the_key_wrapper() {

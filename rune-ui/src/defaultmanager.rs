@@ -56,11 +56,25 @@ mod linux {
     }
 
     /// Quote an argument for an Exec line (not a shell, but its own rules).
+    ///
+    /// The desktop entry specification lists the characters that need a
+    /// quoted argument, and inside quotes `"`, `` ` ``, `$` and `\` take a
+    /// backslash. `%` starts a field code anywhere, so a literal one is `%%`.
     pub(super) fn quote(value: &str) -> String {
-        if !value.is_empty() && !value.chars().any(|c| c.is_whitespace() || c == '"' || c == '\'' || c == '\\') {
-            return value.to_string();
+        const RESERVED: &[char] = &[
+            '"', '\'', '\\', '>', '<', '~', '|', '&', ';', '$', '*', '?', '#', '(', ')', '`',
+        ];
+        let value = value.replace('%', "%%");
+        if !value.is_empty() && !value.chars().any(|c| c.is_whitespace() || RESERVED.contains(&c)) {
+            return value;
         }
-        let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
+        let mut escaped = String::with_capacity(value.len() + 2);
+        for c in value.chars() {
+            if matches!(c, '"' | '`' | '$' | '\\') {
+                escaped.push('\\');
+            }
+            escaped.push(c);
+        }
         format!("\"{escaped}\"")
     }
 
@@ -551,6 +565,8 @@ mod linux_tests {
         assert_eq!(quote_for_test("/usr/bin/lyre"), "/usr/bin/lyre");
         assert_eq!(quote_for_test("/home/a b/lyre"), "\"/home/a b/lyre\"");
         assert_eq!(quote_for_test("/home/a\"b/lyre"), "\"/home/a\\\"b/lyre\"");
+        assert_eq!(quote_for_test("/opt/$HOME`x`/lyre"), "\"/opt/\\$HOME\\`x\\`/lyre\"");
+        assert_eq!(quote_for_test("/opt/100%/lyre"), "/opt/100%%/lyre");
     }
 }
 

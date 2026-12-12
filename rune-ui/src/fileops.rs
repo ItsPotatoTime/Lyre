@@ -524,8 +524,6 @@ fn copy_file_chunked(
 #[cfg(windows)]
 fn copy_link(src: &Path, dst: &Path) -> Result<(), String> {
     use std::os::windows::fs::{MetadataExt, symlink_dir, symlink_file};
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
     let target = fs::read_link(src).map_err(|e| format!("{}: {e}", src.display()))?;
     // A junction target is resolved relative to the link's folder, not the
@@ -543,16 +541,7 @@ fn copy_link(src: &Path, dst: &Path) -> Result<(), String> {
         let _ = fs::create_dir_all(parent);
     }
     if is_dir_link {
-        // No shell: paths go straight to mklink, so spaces, `&` and `|` in a
-        // name cannot break the command or run a second one. Each argument is
-        // quoted only by CreateProcess's exact-argument rule.
-        let made = std::process::Command::new("cmd")
-            .args(["/C", "mklink", "/J"])
-            .arg(dst)
-            .arg(&absolute)
-            .creation_flags(CREATE_NO_WINDOW)
-            .output();
-        if made.as_ref().is_ok_and(|out| out.status.success()) {
+        if make_junction(dst, &absolute).is_ok() {
             return Ok(());
         }
         symlink_dir(&target, dst)
@@ -564,6 +553,121 @@ fn copy_link(src: &Path, dst: &Path) -> Result<(), String> {
         symlink_file(&target, dst)
             .map_err(|e| format!("{}: could not recreate link: {e}", src.display()))
     }
+}
+
+/// Create a directory junction at `link` pointing at `target`, by writing the
+/// reparse point directly. This used to run `cmd /C mklink /J`, and cmd is a
+/// shell: std quotes an argument only when it holds whitespace or a quote, so
+/// a junction named with `&` and no spaces split the line and ran the rest as
+/// a command during a copy.
+#[cfg(windows)]
+fn make_junction(link: &Path, target: &Path) -> std::io::Result<()> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateFileW(
+            name: *const u16,
+            access: u32,
+            share: u32,
+            security: *mut c_void,
+            disposition: u32,
+            flags: u32,
+            template: usize,
+        ) -> usize;
+        fn DeviceIoControl(
+            device: usize,
+            code: u32,
+            input: *mut c_void,
+            input_len: u32,
+            output: *mut c_void,
+            output_len: u32,
+            returned: *mut u32,
+            overlapped: *mut c_void,
+        ) -> i32;
+        fn CloseHandle(handle: usize) -> i32;
+    }
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const OPEN_EXISTING: u32 = 3;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FSCTL_SET_REPARSE_POINT: u32 = 0x0009_00A4;
+    const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+    const INVALID_HANDLE_VALUE: usize = usize::MAX;
+
+    // A junction names a local absolute path in NT form (\??\C:\...).
+    // Network targets cannot be junctions; the caller falls back to a
+    // symbolic link for those.
+    let plain = target.as_os_str().to_string_lossy();
+    let plain = plain.strip_prefix(r"\\?\").unwrap_or(&plain);
+    let bytes = plain.as_bytes();
+    if plain.starts_with(r"\\") || plain.starts_with("UNC\\") || bytes.len() < 3 || bytes[1] != b':' {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "a junction needs a local absolute target",
+        ));
+    }
+    let print: Vec<u16> = plain.encode_utf16().collect();
+    let substitute: Vec<u16> = r"\??\".encode_utf16().chain(print.iter().copied()).collect();
+    let sub_bytes = substitute.len() * 2;
+    let print_bytes = print.len() * 2;
+    // Mount point layout: four u16 name offsets/lengths, then both names,
+    // each followed by a terminating NUL.
+    let data_len = 8 + sub_bytes + 2 + print_bytes + 2;
+    if data_len > 16 * 1024 - 8 {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "junction target too long"));
+    }
+    let mut buffer: Vec<u8> = Vec::with_capacity(8 + data_len);
+    buffer.extend_from_slice(&IO_REPARSE_TAG_MOUNT_POINT.to_le_bytes());
+    buffer.extend_from_slice(&(data_len as u16).to_le_bytes());
+    buffer.extend_from_slice(&0u16.to_le_bytes());
+    buffer.extend_from_slice(&0u16.to_le_bytes());
+    buffer.extend_from_slice(&(sub_bytes as u16).to_le_bytes());
+    buffer.extend_from_slice(&((sub_bytes + 2) as u16).to_le_bytes());
+    buffer.extend_from_slice(&(print_bytes as u16).to_le_bytes());
+    for unit in substitute.iter().chain([&0u16]).chain(print.iter()).chain([&0u16]) {
+        buffer.extend_from_slice(&unit.to_le_bytes());
+    }
+
+    fs::create_dir(link)?;
+    let name: Vec<u16> = link.as_os_str().encode_wide().chain([0]).collect();
+    // SAFETY: a NUL-terminated path, and a buffer laid out as
+    // REPARSE_DATA_BUFFER that outlives the call; the handle is closed below.
+    let result = unsafe {
+        let handle = CreateFileW(
+            name.as_ptr(),
+            GENERIC_WRITE,
+            0,
+            std::ptr::null_mut(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            0,
+        );
+        if handle == INVALID_HANDLE_VALUE {
+            Err(std::io::Error::last_os_error())
+        } else {
+            let mut returned = 0u32;
+            let ok = DeviceIoControl(
+                handle,
+                FSCTL_SET_REPARSE_POINT,
+                buffer.as_mut_ptr().cast(),
+                buffer.len() as u32,
+                std::ptr::null_mut(),
+                0,
+                &mut returned,
+                std::ptr::null_mut(),
+            );
+            let error = (ok == 0).then(std::io::Error::last_os_error);
+            CloseHandle(handle);
+            error.map_or(Ok(()), Err)
+        }
+    };
+    if result.is_err() {
+        // Only the empty folder made above, never anything that was there.
+        let _ = fs::remove_dir(link);
+    }
+    result
 }
 
 #[cfg(unix)]
@@ -1975,6 +2079,32 @@ mod tests {
 
     fn noop(_: Progress) -> bool {
         true
+    }
+
+    /// A junction named with `&` and no spaces used to split the `cmd /C
+    /// mklink` line, and cmd ran the rest (here `md,<name>`) as a command.
+    #[cfg(windows)]
+    #[test]
+    fn copying_a_junction_never_runs_its_name_as_a_command() {
+        let base = scratch("junction-name");
+        let target = base.join("target");
+        fs::create_dir_all(&target).unwrap();
+        fs::write(target.join("kept.txt"), b"x").unwrap();
+        let source = base.join("source");
+        make_junction(&source, &target).expect("make a junction to copy");
+        let marker = std::env::current_dir().unwrap().join("lyre-junction-ran-24");
+        let _ = fs::remove_dir(&marker);
+
+        let copied = base.join("copy&md,lyre-junction-ran-24");
+        copy_link(&source, &copied).expect("the junction is recreated");
+
+        let ran = marker.exists();
+        let _ = fs::remove_dir(&marker);
+        assert!(!ran, "the junction name was run as a command");
+        assert_eq!(fs::read_to_string(copied.join("kept.txt")).unwrap(), "x");
+        let _ = fs::remove_dir(&copied);
+        let _ = fs::remove_dir(&source);
+        let _ = fs::remove_dir_all(&base);
     }
 
     /// A Recycle Bin record as the shell writes one, in either format.

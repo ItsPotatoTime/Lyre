@@ -359,6 +359,12 @@ pub fn describe(path: &Path, is_dir: bool, kind: &str) -> Details {
         details.extra.extend(folder_facts(path));
         return details;
     }
+    // Only a regular file is opened. Opening a FIFO blocks until something
+    // writes to it, which froze the window for selecting one; devices and
+    // sockets have nothing to describe either.
+    if !entry.file_type().is_file() {
+        return details;
+    }
 
     if let Some((width, height)) = image_size(path) {
         details
@@ -375,7 +381,7 @@ pub fn describe(path: &Path, is_dir: bool, kind: &str) -> Details {
             ));
         }
     }
-    if let Some((lines, words, characters)) = text_shape(path) {
+    if let Some((lines, words, characters)) = text_shape(path, TEXT_COUNT_CAP) {
         details.extra.push(("Lines".into(), lines.to_string()));
         details.extra.push(("Words".into(), words.to_string()));
         details
@@ -421,25 +427,28 @@ fn folder_facts(path: &Path) -> Vec<Fact> {
     )]
 }
 
+/// The most text the preview counts. This runs while the preview draws, so a
+/// multi-gigabyte file, or one under /proc that generates content without
+/// end, must not be read whole.
+const TEXT_COUNT_CAP: u64 = 4 * 1024 * 1024;
+
 /// Lines, words and characters, for a file that is plainly text. A NUL byte in
 /// the first block means it is not, which is the same test the shell uses.
-fn text_shape(path: &Path) -> Option<(usize, usize, usize)> {
+/// Nothing is reported for text longer than `cap`, rather than a count of its
+/// first part.
+fn text_shape(path: &Path, cap: u64) -> Option<(usize, usize, usize)> {
     use std::io::Read;
 
-    let mut file = std::fs::File::open(path).ok()?;
-    let mut head = Vec::new();
-    file.by_ref().take(8192).read_to_end(&mut head).ok()?;
+    let file = std::fs::File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    file.take(cap + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > cap {
+        return None;
+    }
+    let head = &bytes[..bytes.len().min(8192)];
     if head.is_empty() || head.contains(&0) {
         return None;
     }
-    if std::str::from_utf8(&head).is_err() {
-        return None;
-    }
-
-    // The whole file, so a long one is not counted from its first block only.
-    let Ok(bytes) = std::fs::read(path) else {
-        return None;
-    };
     let Ok(text) = std::str::from_utf8(&bytes) else {
         return None;
     };
@@ -586,13 +595,38 @@ mod tests {
 
         let text = dir.join("notes.txt");
         std::fs::write(&text, "one two\nthree\n").unwrap();
-        assert_eq!(text_shape(&text), Some((2, 3, 14)));
+        assert_eq!(text_shape(&text, TEXT_COUNT_CAP), Some((2, 3, 14)));
+        assert_eq!(text_shape(&text, 13), None, "text past the cap is not counted");
 
         let binary = dir.join("blob.bin");
         std::fs::write(&binary, [0u8, 1, 2, 3]).unwrap();
-        assert_eq!(text_shape(&binary), None, "a NUL byte means it is not text");
+        assert_eq!(text_shape(&binary, TEXT_COUNT_CAP), None, "a NUL byte means it is not text");
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Opening a FIFO for reading waits for a writer, so describing one used
+    /// to block the window for as long as nothing wrote.
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_is_described_without_being_opened() {
+        let dir = std::env::temp_dir().join(format!("lyre-meta-fifo-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("README.txt");
+        let made = std::process::Command::new("mkfifo").arg(&fifo).status().expect("mkfifo runs");
+        assert!(made.success());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let path = fifo.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(describe(&path, false, "Text").extra.len());
+        });
+        let facts = rx.recv_timeout(std::time::Duration::from_secs(5));
+        if facts.is_err() {
+            // Release the blocked reader so the test process can exit.
+            let _ = std::fs::OpenOptions::new().write(true).open(&fifo);
+        }
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(facts.expect("describing a FIFO must not block"), 0);
     }
 
     #[test]

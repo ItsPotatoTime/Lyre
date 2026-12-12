@@ -61,6 +61,10 @@ pub fn sender() -> Option<std::sync::mpsc::Sender<OsDragMsg>> {
 static NEXT_ROOT: AtomicU64 = AtomicU64::new(0);
 const PREFIX: &str = "lyre-drop-";
 const MAX_STAGED_ITEMS: usize = 4096;
+/// The most a virtual-file drop may write in total. A drag source decides how
+/// long its streams run, and one that never ends would fill the temp volume.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+const MAX_VIRTUAL_BYTES: u64 = 32 << 30;
 /// The deepest a staged folder may nest, matching fileops' copy guard.
 const MAX_SNAPSHOT_DEPTH: usize = 512;
 
@@ -91,13 +95,13 @@ pub fn stage_with_skipped(paths: &[PathBuf]) -> (Vec<PathBuf>, usize) {
             out.push(path.clone());
             continue;
         }
-        let root = root.get_or_insert_with(|| {
-            std::env::temp_dir().join(format!(
-                "{PREFIX}{}-{}",
-                std::process::id(),
-                NEXT_ROOT.fetch_add(1, Ordering::Relaxed)
-            ))
-        });
+        if root.is_none() {
+            root = make_root(PREFIX);
+        }
+        let Some(root) = root.as_ref() else {
+            skipped += 1;
+            continue;
+        };
         let name = path
             .file_name()
             .map(PathBuf::from)
@@ -116,6 +120,60 @@ pub fn stage_with_skipped(paths: &[PathBuf]) -> (Vec<PathBuf>, usize) {
         }
     }
     (out, skipped)
+}
+
+/// A new, empty staging folder in temp named `<prefix><pid>-<counter>`, made by
+/// this call. `create_dir` fails on anything already standing at the name, a
+/// planted link included, where `create_dir_all` would have accepted it and
+/// staged the dragged files through it.
+fn make_root(prefix: &str) -> Option<PathBuf> {
+    for _ in 0..100 {
+        let root = std::env::temp_dir().join(format!(
+            "{prefix}{}-{}",
+            std::process::id(),
+            NEXT_ROOT.fetch_add(1, Ordering::Relaxed)
+        ));
+        match std::fs::create_dir(&root) {
+            Ok(()) => return Some(root),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+/// Copy a stream to `out` until it ends, spending from `left`. `read` fills
+/// the buffer and returns its status and byte count, like `IStream::Read`.
+/// False when the stream fails, the write fails, or the budget runs out.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn pump(
+    mut read: impl FnMut(&mut [u8]) -> (i32, u32),
+    out: &mut impl std::io::Write,
+    left: &mut u64,
+) -> bool {
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let (hr, count) = read(&mut buf);
+        if count > 0 {
+            if u64::from(count) > *left {
+                return false;
+            }
+            *left -= u64::from(count);
+            if out.write_all(&buf[..count as usize]).is_err() {
+                return false;
+            }
+        }
+        if hr < 0 {
+            return false;
+        }
+        // S_OK means a full buffer with more behind it. The final, partial
+        // read reports S_FALSE with its byte count set, and those bytes are
+        // written above before the loop stops; breaking on the status first
+        // would lose the tail of nearly every virtual file.
+        if hr != 0 || count == 0 {
+            return true;
+        }
+    }
 }
 
 /// Remove the extracted virtual-file folders a drop left behind. They are
@@ -802,11 +860,12 @@ pub mod win {
             }
             let count_bytes = GlobalSize(group.data);
             let members = parse_descriptors(std::slice::from_raw_parts(ptr as *const u8, count_bytes));
-            let root = std::env::temp_dir().join(format!(
-                "lyre-virtual-{}-{}",
-                std::process::id(),
-                super::NEXT_ROOT.fetch_add(1, Ordering::Relaxed)
-            ));
+            let Some(root) = super::make_root("lyre-virtual-") else {
+                GlobalUnlock(group.data);
+                ReleaseStgMedium(&mut { group });
+                return Vec::new();
+            };
+            let mut left = super::MAX_VIRTUAL_BYTES;
             let mut out = Vec::new();
             let mut dir_times: Vec<(PathBuf, VirtualMember)> = Vec::new();
             for member in members {
@@ -841,31 +900,20 @@ pub mod win {
                     ReleaseStgMedium(&mut { stream_medium });
                     continue;
                 };
-                let mut buf = vec![0u8; 64 * 1024];
-                let mut ok = true;
-                loop {
-                    let mut read = 0u32;
-                    let hr = ((*(*stream)).read)(stream as *mut c_void, buf.as_mut_ptr().cast(), buf.len() as u32, &mut read);
-                    if read > 0 {
-                        use std::io::Write;
-                        if file.write_all(&buf[..read as usize]).is_err() {
-                            ok = false;
-                            break;
-                        }
-                    }
-                    if hr < 0 {
-                        ok = false;
-                        break;
-                    }
-                    // S_OK means a full buffer with more behind it. The final,
-                    // partial read reports S_FALSE with its byte count set, and
-                    // those bytes are written above before the loop stops;
-                    // breaking on the status first would lose the tail of
-                    // nearly every virtual file.
-                    if hr != S_OK || read == 0 {
-                        break;
-                    }
-                }
+                let ok = super::pump(
+                    |buf| {
+                        let mut read = 0u32;
+                        let hr = ((*(*stream)).read)(
+                            stream as *mut c_void,
+                            buf.as_mut_ptr().cast(),
+                            buf.len() as u32,
+                            &mut read,
+                        );
+                        (hr, read)
+                    },
+                    &mut file,
+                    &mut left,
+                );
                 if ok {
                     if let Some(times) = build_descriptor_times(&member) {
                         let _ = file.set_times(times);
@@ -1561,9 +1609,11 @@ pub mod linux {
                     if XGetWindowProperty(d, over, aware, 0, 1, 0, 0, &mut ty, &mut fmt, &mut n, &mut after, &mut prop) == 0
                         && !prop.is_null()
                     {
-                        let version = *(prop as *const c_ulong);
+                        // Read the version only from a real 32-bit property
+                        // with at least one item; anything else is not XdndAware.
+                        let version = (n >= 1 && fmt == 32).then(|| *(prop as *const c_ulong));
                         XFree(prop);
-                        if version >= 3 {
+                        if version.is_some_and(|version| version >= 3) {
                             entered = true;
                             let mut ev: XEvent = std::mem::zeroed();
                             ev.client.type_ = CLIENT_MESSAGE;
@@ -1819,6 +1869,57 @@ pub mod linux {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The next root name is predictable, so something already standing
+    /// there (a planted link) must be skipped, never staged through.
+    #[cfg(unix)]
+    #[test]
+    fn a_staging_root_is_never_something_already_there() {
+        let prefix = "lyre-test-root-";
+        let elsewhere = std::env::temp_dir().join(format!("lyre-test-elsewhere-{}", std::process::id()));
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let next = NEXT_ROOT.load(Ordering::Relaxed);
+        let planted: Vec<PathBuf> = (next..next + 8)
+            .map(|n| std::env::temp_dir().join(format!("{prefix}{}-{n}", std::process::id())))
+            .collect();
+        for path in &planted {
+            let _ = std::os::unix::fs::symlink(&elsewhere, path);
+        }
+        let root = make_root(prefix).expect("a fresh root");
+        let meta = std::fs::symlink_metadata(&root).unwrap();
+        let fresh = meta.is_dir() && !meta.file_type().is_symlink();
+        let _ = std::fs::remove_dir(&root);
+        for path in &planted {
+            let _ = std::fs::remove_file(path);
+        }
+        let _ = std::fs::remove_dir_all(&elsewhere);
+        assert!(fresh, "the root is a directory this call made");
+    }
+
+    #[test]
+    fn a_virtual_stream_stops_at_the_byte_budget() {
+        // A source that never ends: every read is a full buffer and S_OK.
+        let endless = |buf: &mut [u8]| (0, buf.len() as u32);
+        let mut sink = Vec::new();
+        let mut left = 200_000u64;
+        assert!(!pump(endless, &mut sink, &mut left));
+        assert!(sink.len() as u64 <= 200_000);
+
+        let mut sent = false;
+        let short = |buf: &mut [u8]| {
+            if sent {
+                return (1, 0);
+            }
+            sent = true;
+            buf[..5].copy_from_slice(b"hello");
+            (1, 5) // S_FALSE with the final bytes
+        };
+        let mut sink = Vec::new();
+        let mut left = 100u64;
+        assert!(pump(short, &mut sink, &mut left));
+        assert_eq!(sink, b"hello");
+        assert_eq!(left, 95);
+    }
 
     #[test]
     fn staging_survives_the_source_deleting_its_temp_tree() {

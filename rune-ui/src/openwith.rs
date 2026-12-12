@@ -73,8 +73,9 @@ pub fn extension_of(path: &str) -> String {
         .unwrap_or_default()
 }
 
-/// The program a command line starts with, unquoted. Used for the `Exec=` field
-/// of a `.desktop` entry and for a Windows `shell\open\command`.
+/// The program a command line starts with, unquoted. Used for the program
+/// of a Windows `shell\open\command`.
+#[cfg(any(test, target_os = "windows"))]
 #[cfg_attr(test, allow(dead_code))]
 fn program_of(command: &str) -> Option<&str> {
     let rest = command.trim_start();
@@ -96,7 +97,7 @@ fn program_of(command: &str) -> Option<&str> {
 mod freedesktop {
     use super::AppEntry;
     use super::OpenWith;
-    use super::{canonical_mime, parse_aliases, parse_desktop, program_of};
+    use super::{canonical_mime, parse_aliases, parse_desktop};
     use std::collections::hash_map::Entry;
     use std::collections::{HashMap, HashSet};
     use std::path::PathBuf;
@@ -108,7 +109,6 @@ mod freedesktop {
         id: String,
         path: PathBuf,
         name: String,
-        exec: String,
         mimes: Vec<String>,
     }
 
@@ -168,7 +168,6 @@ mod freedesktop {
                     id,
                     path,
                     name: entry.name,
-                    exec: entry.exec,
                     mimes: entry.mimes,
                 });
             }
@@ -280,31 +279,28 @@ mod freedesktop {
     ///
     /// `gio launch` applies the desktop's own launching rules, including the
     /// `Exec` field codes, so it does the argument handling rather than this
-    /// code getting it wrong on a path with a space in it. Only when `gio` is
-    /// missing does this fall back to running the program directly.
+    /// code getting it wrong on a path with a space in it. Without `gio` this
+    /// refuses: running just the first word of `Exec` with the file as its
+    /// argument turned `sh /opt/app/run.sh %f` into `sh <the file>`, executing
+    /// the file the person meant to open.
     pub fn open_with_app(path: &str, app_id: &str) -> Result<(), String> {
         let desktop = all_desktops()
             .into_iter()
             .find(|desktop| desktop.id == app_id)
             .ok_or_else(|| format!("{app_id} is no longer installed."))?;
 
-        if Command::new("gio")
+        Command::new("gio")
             .arg("launch")
             .arg(&desktop.path)
             .arg(path)
             .spawn()
-            .is_ok()
-        {
-            return Ok(());
-        }
-
-        let program = program_of(&desktop.exec)
-            .ok_or_else(|| format!("{} has no command to run.", desktop.name))?;
-        Command::new(program)
-            .arg(path)
-            .spawn()
             .map(|_| ())
-            .map_err(|err| format!("Could not start {}: {err}", desktop.name))
+            .map_err(|err| {
+                format!(
+                    "Could not start {}: opening with a chosen app needs gio (part of GLib), which could not be run: {err}",
+                    desktop.name
+                )
+            })
     }
 
     pub fn set_default_app(path: &str, app_id: &str) -> Result<String, String> {
@@ -326,7 +322,6 @@ mod freedesktop {
 #[cfg(any(all(unix, not(target_os = "macos")), test))]
 struct DesktopEntry {
     name: String,
-    exec: String,
     mimes: Vec<String>,
 }
 
@@ -335,7 +330,7 @@ struct DesktopEntry {
 #[cfg(any(all(unix, not(target_os = "macos")), test))]
 fn parse_desktop(text: &str) -> Option<DesktopEntry> {
     let mut name = None;
-    let mut exec = None;
+    let mut has_exec = false;
     let mut mimes = Vec::new();
     let mut hidden = false;
     let mut is_application = false;
@@ -355,7 +350,7 @@ fn parse_desktop(text: &str) -> Option<DesktopEntry> {
         };
         match key.trim() {
             "Name" => name = name.or_else(|| Some(value.trim().to_string())),
-            "Exec" => exec = Some(value.trim().to_string()),
+            "Exec" => has_exec = !value.trim().is_empty(),
             "MimeType" => {
                 mimes = value
                     .split(';')
@@ -370,14 +365,11 @@ fn parse_desktop(text: &str) -> Option<DesktopEntry> {
         }
     }
 
-    if hidden || !is_application {
+    // An entry with nothing to run cannot open anything.
+    if hidden || !is_application || !has_exec {
         return None;
     }
-    Some(DesktopEntry {
-        name: name?,
-        exec: exec?,
-        mimes,
-    })
+    Some(DesktopEntry { name: name?, mimes })
 }
 
 /// Read a shared-mime-info `aliases` database into `(alias, canonical)` pairs.
@@ -999,7 +991,6 @@ mod tests {
         )
         .expect("should parse");
         assert_eq!(entry.name, "Text Editor");
-        assert_eq!(entry.exec, "editor %F");
         assert_eq!(entry.mimes, vec!["text/plain", "text/csv"]);
     }
 

@@ -666,22 +666,31 @@ mod win {
     }
 
     /// A background verb is a command line written for a folder: `%V`/`%1` take
-    /// the folder's place, and the result runs through the command interpreter.
+    /// the folder's place.
     fn run_background(verb: &str, folder: &str) -> Result<(), String> {
         let key = format!("Directory\\Background\\shell\\{verb}\\command");
         let template =
             value(&key, None).ok_or_else(|| format!("{verb} no longer has a command to run."))?;
-        let quoted = format!("\"{folder}\"");
-        let mut line = template;
-        for token in ["%V", "%1"] {
-            let surround = format!("\"{token}\"");
-            if line.contains(&surround) {
-                line = line.replace(&surround, &quoted);
-            } else {
-                line = line.replace(token, &quoted);
-            }
+        launch(&template, &[folder.to_string()])
+    }
+
+    /// Run a registry command template against `paths` the way Explorer does:
+    /// the template's own program, started directly. These lines used to go
+    /// through `cmd /c`, which expands `%NAME%` even inside quotes, so a file
+    /// named with `%` could rewrite the command. Environment references in the
+    /// template are expanded before any name goes in, never after.
+    fn launch(template: &str, paths: &[String]) -> Result<(), String> {
+        use std::os::windows::process::CommandExt;
+        let line = super::expand_template(&expand(template), paths);
+        let (program, args) = super::split_program(&line);
+        if program.is_empty() {
+            return Err("That item has no command to run.".into());
         }
-        execute("open", "cmd.exe", Some(&format!("/c {line}")))
+        std::process::Command::new(program)
+            .raw_arg(args)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("Windows could not run {program}: {e}"))
     }
 
     pub fn run(verb: &Verb, paths: &[String]) -> Result<(), String> {
@@ -707,8 +716,7 @@ mod win {
         if template.trim().is_empty() {
             return Err("That item has no command to run.".into());
         }
-        let line = super::expand_template(template, paths);
-        execute("open", "cmd.exe", Some(&format!("/c {line}")))
+        launch(template, paths)
     }
 
     pub fn open_default(path: &str) -> Result<(), String> {
@@ -832,9 +840,40 @@ fn expand_template(template: &str, paths: &[String]) -> String {
     out
 }
 
+/// The program a command line starts, and the rest of the line untouched:
+/// a quoted first token runs to its closing quote, a bare one to the first
+/// space.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn split_program(line: &str) -> (&str, &str) {
+    let line = line.trim_start();
+    let (program, rest) = if let Some(quoted) = line.strip_prefix('"') {
+        match quoted.find('"') {
+            Some(end) => (&quoted[..end], &quoted[end + 1..]),
+            None => (quoted, ""),
+        }
+    } else {
+        match line.find(char::is_whitespace) {
+            Some(end) => (&line[..end], &line[end..]),
+            None => (line, ""),
+        }
+    };
+    (program, rest.trim_start())
+}
+
 #[cfg(test)]
 mod tests {
-    use super::expand_template;
+    use super::{expand_template, split_program};
+
+    #[test]
+    fn a_verb_runs_its_own_program_and_names_stay_arguments() {
+        let paths = vec![r"C:\drop\%COMSPEC% & calc".to_string()];
+        let line = expand_template(r#""C:\Program Files\7-Zip\7zG.exe" a "%1""#, &paths);
+        let (program, args) = split_program(&line);
+        assert_eq!(program, r"C:\Program Files\7-Zip\7zG.exe");
+        assert_eq!(args, r#"a "C:\drop\%COMSPEC% & calc""#);
+        assert_eq!(split_program("notepad.exe  \"x\""), ("notepad.exe", "\"x\""));
+        assert_eq!(split_program("  wt.exe"), ("wt.exe", ""));
+    }
 
     #[test]
     fn expand_template_preserves_percent_tokens_inside_paths() {

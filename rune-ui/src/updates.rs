@@ -239,7 +239,10 @@ fn verify(data: &[u8], signature_b64: &str) -> Result<(), String> {
 /// which is atomic: the running process keeps the old file until it exits.
 ///
 /// The staging name starts with a dot so a leftover from a failed attempt is not
-/// mistaken for the application, and anything left over is removed.
+/// mistaken for the application, and anything left over is removed. It is
+/// unique to this call and opened with `create_new`, like `stage_temp`: the
+/// folder may be writable by others, and a link planted at a fixed name would
+/// have had the verified bytes written through it into another file.
 #[cfg_attr(not(all(unix, not(target_os = "macos"))), allow(dead_code))]
 fn replace_beside(target: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
     let folder = target
@@ -249,25 +252,43 @@ fn replace_beside(target: &std::path::Path, bytes: &[u8]) -> Result<(), String> 
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .ok_or_else(|| "That file has no name.".to_string())?;
-    let staged = folder.join(format!(".{name}.update"));
-
-    std::fs::write(&staged, bytes).map_err(|e| {
-        format!("Could not write the update beside {}: {e}", target.display())
-    })?;
-    // The replacement must be runnable even though it was just written.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if let Err(e) = std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755)) {
-            let _ = std::fs::remove_file(&staged);
-            return Err(format!("Could not mark the update executable: {e}"));
-        }
-    }
+    let staged = stage_beside(folder, &name, bytes)
+        .map_err(|e| format!("Could not write the update beside {}: {e}", target.display()))?;
     if let Err(e) = std::fs::rename(&staged, target) {
         let _ = std::fs::remove_file(&staged);
         return Err(format!("Could not replace {}: {e}", target.display()));
     }
     Ok(())
+}
+
+/// Write `bytes` to a new file in `folder` that this call created, runnable on
+/// Unix, and return its path. Nothing standing at a candidate name, file or
+/// link, is ever opened.
+#[cfg_attr(not(all(unix, not(target_os = "macos"))), allow(dead_code))]
+fn stage_beside(folder: &std::path::Path, name: &str, bytes: &[u8]) -> std::io::Result<std::path::PathBuf> {
+    use std::io::Write as _;
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    for _ in 0..100 {
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = folder.join(format!(".{name}.{}-{n}.update", std::process::id()));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        // The replacement must be runnable even though it was just written.
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o755);
+        match options.open(&path) {
+            Ok(mut file) => {
+                if let Err(e) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+                    let _ = std::fs::remove_file(&path);
+                    return Err(e);
+                }
+                return Ok(path);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::other("no free staging name"))
 }
 
 /// Write the installer somewhere temporary and hand it to the platform.
@@ -434,6 +455,27 @@ mod tests {
         assert_eq!(base64_decode("TWE=").unwrap(), b"Ma");
         assert_eq!(base64_decode("TQ==").unwrap(), b"M");
         assert_eq!(base64_decode("").unwrap(), b"");
+    }
+
+    /// A link planted at the old fixed staging name had the verified bytes
+    /// written through it into whatever file it pointed at.
+    #[cfg(unix)]
+    #[test]
+    fn staging_never_writes_through_a_planted_link() {
+        let dir = std::env::temp_dir().join(format!("lyre-update-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("Lyre.AppImage");
+        std::fs::write(&target, b"the old build").unwrap();
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, b"precious").unwrap();
+        std::os::unix::fs::symlink(&victim, dir.join(".Lyre.AppImage.update")).unwrap();
+
+        replace_beside(&target, b"the new build").expect("replacement should succeed");
+
+        assert_eq!(std::fs::read(&target).unwrap(), b"the new build");
+        assert_eq!(std::fs::read(&victim).unwrap(), b"precious");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

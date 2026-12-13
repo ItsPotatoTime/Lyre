@@ -353,14 +353,32 @@ fn breadcrumb(m opal.Model[AppState], st &AppState) opal.View {
 		.border(col(hex_field_line), 1)
 }
 
+// search_theme lines Opal's field chrome up with the port's own field
+// boxes: the field strokes its border in separator at corner_radius
+// minus one, where the breadcrumb box uses hex_field_line at radius 4.
+fn search_theme() opal.Theme {
+	return opal.Theme{
+		...lyre_theme()
+		separator:     col(hex_field_line)
+		corner_radius: 5
+	}
+}
+
 fn search_field(m opal.Model[AppState], st &AppState) opal.View {
 	name := os.base(st.nav.current)
 	label := if name == '' { 'Search' } else { 'Search ${name}' }
-	return opal.hstack([
-		opal.text_field(label, opal.bind(m, 'query')).frame(max_width: opal.inf),
-		glyph_view('search', 14, col(hex_secondary)),
-	], spacing: 6).padding_xy(10, 0).frame(width: 260, height: 30)
-		.background(col(hex_field)).corner_radius(4).border(col(hex_field_line), 1)
+	// Opal's text field is a sealed control that paints its own box
+	// (background, border, radius, a fixed height), so the search box
+	// has to BE the field itself. The earlier version wrapped the field
+	// in a second bordered box, and the two rounded rectangles landed
+	// at different heights and widths: the doubling the parity review
+	// caught, with the glyph boxed off at the field's right border.
+	// Here the glyph overlays the field's right end, inside the same
+	// box, as in the original.
+	return opal.zstack([
+		opal.text_field(label, opal.bind(m, 'query')).frame(width: 260, height: 30),
+		glyph_view('search', 14, col(hex_secondary)).padding_edges(0, 10, 0, 0),
+	], alignment: .trailing).theme(search_theme())
 }
 
 fn command_bar(m opal.Model[AppState], st &AppState, entries []fsmodel.Entry) opal.View {

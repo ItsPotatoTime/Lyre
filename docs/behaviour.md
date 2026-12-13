@@ -165,3 +165,18 @@ refresh as before, and a manual F5 is still there.
 Search results are not re-run automatically: a recursive walk is far too
 expensive to repeat on every change. Starting a new query picks up the current
 state of the disk. [Platform detail](platforms.md#watching-a-folder-for-changes)
+
+## Typing in a folder
+
+With a folder's list in front and nothing else taking the keys, typing opens a
+small bar at the bottom of the list and narrows the folder to the names that
+contain what was typed, ignoring case. It does not walk into subfolders; the
+search box does that. The first match is selected, so Enter opens it, the
+arrows move through the matches, and the matched letters are highlighted.
+
+Backspace takes a letter off (Ctrl+Backspace clears it all) and Escape closes the
+bar; either way the whole folder comes back with the found item still selected
+and scrolled to. A space toggles the focused item until something has been
+typed, and is part of the name after that. Leaving the folder, switching tabs
+or starting a search drops the filter. Quick Access, This PC, the Gallery and
+search results keep jumping to the first name that starts with what was typed.

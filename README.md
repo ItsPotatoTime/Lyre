@@ -68,7 +68,7 @@ Rune's own GPU renderer, with no webview and no JavaScript in the shipped app.
   entries are drawn dimmed so you can tell what they are, and the system's own
   entries stay out of the listing until asked for.
 - **Light, dark or the system's choice**, Explorer's keyboard shortcuts,
-  type-ahead, and rubber-band selection.
+  type-to-filter, and rubber-band selection.
 
 ## Install
 
@@ -221,7 +221,7 @@ bun run dev:web
 | `Home` / `End` / `PageUp` / `PageDown` | Move through the list |
 | `Space` | Toggle the focused item |
 | `Escape` | Clear selection, close a menu |
-| typing | Jump to a name |
+| typing | Filter the folder by name ([details](docs/behaviour.md#typing-in-a-folder)) |
 
 The two side buttons on a mouse are back and forward, walking the same per-tab
 history as `Alt+Left` and `Alt+Right`.

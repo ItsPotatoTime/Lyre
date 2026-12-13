@@ -28,8 +28,8 @@ use std::time::Instant;
 use rune::color::hex;
 use rune::{
     Align, AppSpec, Color, Cursor, Cx, El, GrowthSpec, Image, ImageCache, Key, KeyEvent, LineCap,
-    Live, Phase, Pixels, ScrollSpec, Shape, Span, Spring, SurfaceFit, TextEdit, TextStyle, Tx,
-    WindowOptions, WindowSpec, canvas, col, el, row, run_windows, text, text_input,
+    Live, Phase, Pixels, ScrollSpec, Shape, Span, Spring, SurfaceFit, TextEdit, TextStyle,
+    Transition, Tx, WindowOptions, WindowSpec, canvas, col, el, row, run_windows, text, text_input,
 };
 
 mod defaultmanager;
@@ -1000,6 +1000,10 @@ struct App {
     /// The letters typed so far, for jumping to a name by typing it.
     type_ahead: String,
     type_ahead_at: Instant,
+    /// What has been typed into a folder's list, narrowing it by name. The
+    /// floating bar shows it; Escape or the last Backspace clears it, and
+    /// leaving the folder drops it.
+    quick_filter: String,
     /// The window size in physical pixels that was last written to settings.
     /// `window_pending` is a size being dragged, which replaces it only once it
     /// has stopped changing.
@@ -1248,6 +1252,9 @@ fn switch_tab(s: &mut App, index: usize) {
     if index >= s.tabs.len() || index == s.active_tab {
         return;
     }
+    // The filter belongs to the folder it was typed in; the tab is saved with
+    // its whole listing so it does not come back narrowed with no bar.
+    end_quick_filter(s);
     s.tabs[s.active_tab] = capture_tab(s);
     s.active_tab = index;
     let tab = s.tabs[index].clone();
@@ -1300,6 +1307,7 @@ fn reset_tab_quick_access(s: &mut App) {
 
 /// Open a new tab on Quick Access.
 fn new_tab(s: &mut App) {
+    end_quick_filter(s);
     s.tabs[s.active_tab] = capture_tab(s);
     reset_tab_quick_access(s);
     s.tabs.push(capture_tab(s));
@@ -1312,6 +1320,7 @@ fn close_tab_at(s: &mut App, index: usize) {
     if index >= s.tabs.len() {
         return;
     }
+    end_quick_filter(s);
     if s.tabs.len() <= 1 {
         reset_tab_quick_access(s);
         s.tabs[0] = capture_tab(s);
@@ -2165,10 +2174,12 @@ fn entry_visible(s: &App, e: &Entry) -> bool {
 /// The list stays virtualised: this only holds indices, never built rows.
 fn refresh_visible(s: &mut App) {
     let q = s.search_edit.text.to_lowercase();
+    let quick = quick_filter_needle(s);
     let mut order: Vec<usize> = (0..s.entries.len())
         .filter(|&i| {
             let e = &s.entries[i];
             (q.is_empty() || e.name.to_lowercase().contains(&q))
+                && (quick.is_empty() || name_match(&e.name, &quick).is_some())
                 && entry_visible(s, e)
                 && s.filter.matches(e)
                 && pick_shows(s, e)
@@ -2695,6 +2706,7 @@ fn set_location(s: &mut App, path: PathBuf) {
     s.tab = tab.clone();
     s.search = format!("Search {tab}");
     s.search_edit.text.clear();
+    s.quick_filter.clear();
     s.view = View::Files;
     s.contextual = false;
     s.groups.clear();
@@ -3011,6 +3023,7 @@ fn load(s: &mut App, f: Fixture) {
     clear_selection(s);
     s.notice.clear();
     s.search_edit.text.clear();
+    s.quick_filter.clear();
     match f {
         Fixture::QuickAccess => {
             s.view = View::QuickAccess;
@@ -3344,6 +3357,7 @@ fn init() -> App {
         pending_os_drag: None,
         type_ahead: String::new(),
         type_ahead_at: Instant::now(),
+        quick_filter: String::new(),
         search_pending: None,
         search_cache: None,
         window_settled: (0, 0),
@@ -9165,6 +9179,12 @@ fn name_text(s: &App, e: &crate::Entry, ei: usize, font: TextStyle, color: Color
                 return t.spans(spans);
             }
         }
+    } else if let Some(range) = name_match(&name, &quick_filter_needle(s)) {
+        let indices: Vec<u32> = range.map(|i| i as u32).collect();
+        let spans = highlight_spans(&name, &indices, p.accent.alpha(0.35));
+        if !spans.is_empty() {
+            return t.spans(spans);
+        }
     }
     t
 }
@@ -9213,6 +9233,8 @@ fn start_search(s: &mut App, query: String) {
     s.search_rx = Some(rx);
     s.search_cancel = Some(cancel);
     s.search_query = query;
+    // The search box takes over: its results replace the folder the bar was narrowing.
+    s.quick_filter.clear();
     s.searching = true;
     s.search_busy = true;
     s.search_matched = 0;
@@ -9329,6 +9351,144 @@ fn clear_search(s: &mut App) {
     s.search_cache = None;
     s.marquee_rects.borrow_mut().clear();
     clear_selection(s);
+}
+
+// ---------------------------------------------------------- quick filter ----
+
+/// Whether the type-to-filter bar is up: letters typed into a folder's list
+/// narrow it by name. Only a folder has it; search results and the other pages
+/// keep jumping to a name instead.
+fn quick_filter_active(s: &App) -> bool {
+    !s.quick_filter.is_empty() && s.view == View::Files && !s.searching
+}
+
+/// The filter folded to lower case one character at a time, the way
+/// `name_match` folds the names, or empty when no filter applies.
+fn quick_filter_needle(s: &App) -> String {
+    if quick_filter_active(s) {
+        s.quick_filter.chars().map(fold_char).collect()
+    } else {
+        String::new()
+    }
+}
+
+fn fold_char(c: char) -> char {
+    c.to_lowercase().next().unwrap_or(c)
+}
+
+/// The character offsets of the first place `needle` (already folded) appears
+/// in `name`, ignoring case. One fold per character keeps the offsets lined up
+/// with the name, which a whole-string `to_lowercase` does not for every script.
+fn name_match(name: &str, needle: &str) -> Option<std::ops::Range<usize>> {
+    let needle: Vec<char> = needle.chars().collect();
+    if needle.is_empty() {
+        return None;
+    }
+    let hay: Vec<char> = name.chars().map(fold_char).collect();
+    hay.windows(needle.len())
+        .position(|w| w == needle.as_slice())
+        .map(|start| start..start + needle.len())
+}
+
+/// Set what the bar holds and put the selection on the first match, so Enter
+/// opens it. A selection the filter hides is dropped rather than left to be
+/// deleted or copied unseen.
+fn set_quick_filter(s: &mut App, text: String, tx: &mut Tx) {
+    s.quick_filter = text;
+    refresh_visible(s);
+    match s.visible.first().copied() {
+        Some(ei) => {
+            select_entry(s, ei);
+            tx.scroll_into_view(row_key(s, 0));
+        }
+        None => clear_selection(s),
+    }
+}
+
+/// Close the bar and show the whole folder again. The item it led to stays
+/// selected and is scrolled to, so it can be seen among its neighbours.
+fn close_quick_filter(s: &mut App, tx: &mut Tx) {
+    end_quick_filter(s);
+    if let Some(row) = s.focused.and_then(|ei| row_of(s, ei)) {
+        tx.scroll_into_view(row_key(s, row));
+    }
+}
+
+/// Drop the filter without moving anything, as leaving the folder does.
+fn end_quick_filter(s: &mut App) {
+    if s.quick_filter.is_empty() {
+        return;
+    }
+    s.quick_filter.clear();
+    refresh_visible(s);
+}
+
+/// Text that is typed rather than a shortcut: no Ctrl or Cmd, and off macOS no
+/// Alt alone. Ctrl+Alt together is AltGr on Windows and Linux, which types.
+fn typed_text(ev: &KeyEvent) -> Option<&str> {
+    let Key::Text(text) = &ev.key else { return None };
+    let m = ev.mods;
+    let chord = if cfg!(target_os = "macos") { m.cmd || m.ctrl } else { (m.cmd || m.ctrl) ^ m.alt };
+    (!chord && !text.is_empty() && !text.chars().any(char::is_control)).then_some(text.as_str())
+}
+
+/// The floating bar over a folder's list that shows what has been typed into it.
+fn quick_filter_bar(s: &App, p: Paint) -> El {
+    if !quick_filter_active(s) {
+        return el().key("quick-filter-none");
+    }
+    let shown = s.visible.len();
+    let count = match shown {
+        0 => "No matches".to_string(),
+        1 => "1 match".to_string(),
+        n => format!("{n} matches"),
+    };
+    let keycap = row()
+        .key("quick-filter-close")
+        .h(22.0)
+        .px(7.0)
+        .radius(4.0)
+        .items_center()
+        .border(p.hair, p.line)
+        .hover(p.hover)
+        .cursor(Cursor::Pointer)
+        .on_press(|s: &mut App| end_quick_filter(s))
+        .child(text("Esc").font(CAPTION).color(p.secondary));
+    let typed = row()
+        .grow(1.0)
+        .min_w(0.0)
+        .items_center()
+        .gap(1.0)
+        .child(text(s.quick_filter.as_str()).font(UI_TEXT).color(p.text).truncate())
+        // A caret, so the bar reads as the place the typing goes.
+        .child(el().w(1.5).h(18.0).radius(1.0).fill(p.accent));
+    let pill = style_panel(
+        row()
+            .key("quick-filter-pill")
+            .h(42.0)
+            .pl(14.0)
+            .pr(8.0)
+            .gap(10.0)
+            .items_center()
+            .min_w(260.0)
+            .max_w((content_width(s) - 48.0).clamp(260.0, 560.0)),
+        s,
+        p,
+    )
+    .child(ico(p, Ico::Search, 15.0, p.accent))
+    .child(typed)
+    .child(text(count.as_str()).font(CAPTION).color(if shown == 0 { p.secondary } else { p.tertiary }))
+    .child(keycap);
+    row()
+        .key("quick-filter")
+        .pin(Some(0.0), None, Some(0.0), Some(20.0))
+        .justify_center()
+        .transition(
+            Transition::offset(0.0, 14.0)
+                .combined(Transition::scale(0.96))
+                .combined(Transition::opacity()),
+        )
+        .child(pill)
 }
 
 // ----------------------------------------------------------- auto-update ----
@@ -10788,6 +10948,31 @@ fn handle_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if s.search_edit.focused {
         return false;
     }
+    // While the filter bar is up, Escape and Backspace edit it rather than
+    // clearing the selection or going up a level.
+    if quick_filter_active(s) {
+        match ev.key {
+            Key::Escape => {
+                close_quick_filter(s, tx);
+                return true;
+            }
+            Key::Backspace => {
+                let mut text = s.quick_filter.clone();
+                if ev.mods.ctrl || ev.mods.cmd {
+                    text.clear();
+                } else {
+                    text.pop();
+                }
+                if text.is_empty() {
+                    close_quick_filter(s, tx);
+                } else {
+                    set_quick_filter(s, text, tx);
+                }
+                return true;
+            }
+            _ => {}
+        }
+    }
     if ev.is_command('l')
         || (ev.mods.alt && matches!(&ev.key, Key::Text(t) if t.eq_ignore_ascii_case("d")))
     {
@@ -10921,8 +11106,22 @@ fn handle_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         switch_tab(s, index);
         return true;
     }
-    // Typing jumps to the first name that starts with what has been typed, the
-    // buffer clearing after a pause so two separate jumps do not compound.
+    // In a folder, typing narrows the list to the names that contain what has
+    // been typed, shown in a floating bar. A space starts nothing: it toggles
+    // the focused row until there is a filter for it to be part of.
+    if s.view == View::Files
+        && !s.searching
+        && let Some(text) = typed_text(ev)
+        && (text != " " || !s.quick_filter.is_empty())
+    {
+        let mut next = s.quick_filter.clone();
+        next.push_str(text);
+        set_quick_filter(s, next, tx);
+        return true;
+    }
+    // Elsewhere typing jumps to the first name that starts with what has been
+    // typed, the buffer clearing after a pause so two separate jumps do not
+    // compound.
     if let Key::Text(text) = &ev.key
         && !ev.mods.ctrl
         && !ev.mods.alt
@@ -12346,6 +12545,7 @@ fn files_list(s: &App, p: Paint) -> El {
             Mode::Tiles => tiles_rows(s, p),
             Mode::Grid => grid_rows(s, p),
         })
+        .child(quick_filter_bar(s, p))
 }
 
 fn content(s: &App, p: Paint) -> El {
@@ -12521,7 +12721,7 @@ fn status_bar(s: &App, p: Paint) -> El {
     } else {
         s.notice.as_str()
     };
-    let filtering = !s.search_edit.text.is_empty();
+    let filtering = !s.search_edit.text.is_empty() || quick_filter_active(s);
     let elapsed = if s.scan_ms < 1.0 { "<1 ms".to_string() } else { format!("{:.0} ms", s.scan_ms) };
     let toggle = |which: Ico, active: bool, grid: bool| {
         el().size(24.0, 18.0)
@@ -12749,6 +12949,18 @@ fn main() {
             ("tiles", |s| {
                 load(s, Fixture::Downloads);
                 s.mode = Mode::Tiles;
+            }),
+            // The type-to-filter bar over a folder narrowed by what was typed.
+            // The fixture's authored day groups index the whole list, so they go.
+            ("filter", |s| {
+                load(s, Fixture::Downloads);
+                s.keep_order = false;
+                s.groups.clear();
+                s.quick_filter = "in".into();
+                refresh_visible(s);
+                if let Some(&ei) = s.visible.first() {
+                    select_entry(s, ei);
+                }
             }),
             ("menu", |s| {
                 load(s, Fixture::Downloads);
@@ -16393,6 +16605,103 @@ mod bugfix_tests {
             _ => panic!("expected NewFolder dialog"),
         }
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn name_match_ignores_case_and_reports_character_offsets() {
+        assert_eq!(name_match("Résumé.PDF", "umé.p"), Some(3..8));
+        assert_eq!(name_match("Notes", "NOTES"), None, "the needle arrives folded");
+        assert_eq!(name_match("Notes", "otes"), Some(1..5));
+        assert_eq!(name_match("Notes", ""), None);
+        assert_eq!(name_match("ab", "abc"), None);
+    }
+
+    #[test]
+    fn typing_in_a_folder_filters_it_and_escape_restores_it() {
+        let key = |k: Key| KeyEvent { key: k, mods: Default::default() };
+        let typed = |t: &str| key(Key::Text(t.into()));
+        let mut s = init();
+        s.view = View::Files;
+        s.keep_order = false;
+        s.groups.clear();
+        s.entries = vec![
+            make_test_entry("alpha.txt", "/x/alpha.txt", false, None),
+            make_test_entry("Beta.md", "/x/Beta.md", false, None),
+            make_test_entry("gamma", "/x/gamma", true, None),
+        ];
+        refresh_visible(&mut s);
+        assert_eq!(s.visible.len(), 3);
+        let mut rt = rune::Runtime::new(init(), view, (800.0, 600.0), rune::Env::new(true, 1.0));
+        rt.update(|_, tx| {
+            // A space with nothing typed toggles the focused row, as before.
+            s.focused = Some(0);
+            assert!(handle_key(&mut s, &typed(" "), tx));
+            assert!(s.quick_filter.is_empty());
+            assert_eq!(s.selected, vec![0]);
+
+            // Letters narrow the list, any case, and select the first match.
+            assert!(handle_key(&mut s, &typed("B"), tx));
+            assert!(quick_filter_active(&s));
+            assert_eq!(s.visible, vec![1]);
+            assert_eq!(s.selected, vec![1]);
+            assert!(handle_key(&mut s, &typed("e"), tx));
+            assert_eq!(s.quick_filter, "Be");
+            assert_eq!(s.visible, vec![1]);
+
+            // With a filter, a space is part of it; nothing matches, so nothing
+            // stays selected to be acted on unseen.
+            assert!(handle_key(&mut s, &typed(" "), tx));
+            assert!(s.visible.is_empty());
+            assert!(s.selected.is_empty());
+
+            // Backspace edits the filter rather than going up a level.
+            let root = s.root.clone();
+            assert!(handle_key(&mut s, &key(Key::Backspace), tx));
+            assert_eq!(s.quick_filter, "Be");
+            assert_eq!(s.root, root);
+            assert_eq!(s.visible, vec![1]);
+
+            // A shortcut is not typing.
+            let ctrl_b = KeyEvent {
+                key: Key::Text("b".into()),
+                mods: rune::Mods { ctrl: true, ..Default::default() },
+            };
+            handle_key(&mut s, &ctrl_b, tx);
+            assert_eq!(s.quick_filter, "Be");
+
+            // Escape closes the bar, shows the whole folder and keeps the find.
+            assert!(handle_key(&mut s, &key(Key::Escape), tx));
+            assert!(!quick_filter_active(&s));
+            assert_eq!(s.visible.len(), 3);
+            assert_eq!(s.selected, vec![1]);
+
+            // The last Backspace closes the bar too.
+            assert!(handle_key(&mut s, &typed("g"), tx));
+            assert_eq!(s.visible, vec![2]);
+            assert!(handle_key(&mut s, &key(Key::Backspace), tx));
+            assert!(s.quick_filter.is_empty());
+            assert_eq!(s.visible.len(), 3);
+
+            // The search box keeps its own typing.
+            s.search_edit.focused = true;
+            assert!(!handle_key(&mut s, &typed("a"), tx));
+            assert!(s.quick_filter.is_empty());
+            s.search_edit.focused = false;
+
+            // Other pages keep jumping to a name instead.
+            s.view = View::ThisPc;
+            handle_key(&mut s, &typed("a"), tx);
+            assert!(s.quick_filter.is_empty());
+        });
+
+        // A new tab drops the filter, and the tab left behind is saved whole.
+        s.view = View::Files;
+        s.quick_filter = "alp".into();
+        refresh_visible(&mut s);
+        assert_eq!(s.visible, vec![0]);
+        new_tab(&mut s);
+        assert!(s.quick_filter.is_empty());
+        assert_eq!(s.tabs[0].visible.len(), 3);
     }
 
     #[test]

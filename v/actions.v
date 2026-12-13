@@ -37,18 +37,25 @@ mut:
 	show_ext      bool = true // file name extensions, from the View menu
 	compact       bool // compact rows, from the View menu
 	nav_open      bool = true // the navigation rail, from the View menu
+	list_nonce    int // bumped by the error state's retry to force a re-read
 }
 
 // visible_entries computes what the listing shows right now: the current
 // folder's entries, or the search results when a query is typed. Reading on
 // each build keeps the port simple and always current; the Rust build
 // streams and caches instead, which the README for this port says plainly.
-fn visible_entries(st &AppState) []fsmodel.Entry {
+// The second result is the folder read error, '' when the read worked: an
+// unreadable folder must render as an error, never as an empty folder.
+fn visible_entries(st &AppState) ([]fsmodel.Entry, string) {
 	mut entries := []fsmodel.Entry{}
+	mut read_err := ''
 	if st.query.trim_space() != '' {
 		entries = fsmodel.search_names(st.nav.current, st.query, st.show_hidden, 500)
 	} else {
-		entries = fsmodel.list_dir(st.nav.current, st.show_hidden) or { []fsmodel.Entry{} }
+		entries = fsmodel.list_dir(st.nav.current, st.show_hidden) or {
+			read_err = err.msg()
+			[]fsmodel.Entry{}
+		}
 	}
 	key := match st.sort_key {
 		1 { fsmodel.SortKey.size }
@@ -60,7 +67,7 @@ fn visible_entries(st &AppState) []fsmodel.Entry {
 	if st.filter != 0 {
 		entries = entries.filter(filter_match(st.filter, it))
 	}
-	return entries
+	return entries, read_err
 }
 
 // filter_match is the Filter menu's predicate, kind for kind the same
@@ -229,9 +236,9 @@ fn act_clipboard(m opal.Model[AppState], entries []fsmodel.Entry, cut bool) {
 		st.clip = paths.clone()
 		st.clip_cut = cut
 		st.status = if cut {
-			'Cut ${paths.len} item(s)'
+			'Cut ${paths.len} ${item_word(paths.len)}'
 		} else {
-			'Copied ${paths.len} item(s)'
+			'Copied ${paths.len} ${item_word(paths.len)}'
 		}
 	})
 }
@@ -358,7 +365,7 @@ fn act_trash(m opal.Model[AppState], entries []fsmodel.Entry) {
 		st.status = if failure != '' {
 			failure
 		} else {
-			'Moved ${done} item(s) to the trash'
+			'Moved ${done} ${item_word(done)} to the trash'
 		}
 	})
 }
@@ -429,6 +436,11 @@ fn act_sort(m opal.Model[AppState], key int) {
 	})
 }
 
+// act_move_focus moves the keyboard focus and selects what it lands on.
+// The original's move_focus selects the entry it lands on, so the selection,
+// the focus ring and the details pane all track the arrows together; moving
+// focus alone left the ring invisible (it renders only on the selected row)
+// while the pane followed focus, so the two visibly disagreed.
 fn act_move_focus(m opal.Model[AppState], entries []fsmodel.Entry, delta int) {
 	m.update(fn [entries, delta] (mut st AppState) {
 		if entries.len == 0 {
@@ -442,5 +454,41 @@ fn act_move_focus(m opal.Model[AppState], entries []fsmodel.Entry, delta int) {
 			f = entries.len - 1
 		}
 		st.focus = f
+		st.selected = {
+			entries[f].path: true
+		}
+	})
+}
+
+// act_focus_edge is Home and End: focus and select the first or last entry.
+fn act_focus_edge(m opal.Model[AppState], entries []fsmodel.Entry, last bool) {
+	m.update(fn [entries, last] (mut st AppState) {
+		if entries.len == 0 {
+			return
+		}
+		st.focus = if last { entries.len - 1 } else { 0 }
+		st.selected = {
+			entries[st.focus].path: true
+		}
+	})
+}
+
+// act_focus_page is PageUp and PageDown. The original pages by the number
+// of rows on screen; the port's model carries no viewport metric, so a page
+// is a fixed ten rows.
+fn act_focus_page(m opal.Model[AppState], entries []fsmodel.Entry, dir int) {
+	act_move_focus(m, entries, dir * 10)
+}
+
+fn item_word(n int) string {
+	return if n == 1 { 'item' } else { 'items' }
+}
+
+// act_retry_listing answers the listing error state's Try again: the
+// listing re-reads the folder on every build, so bumping the nonce is all
+// a retry takes.
+fn act_retry_listing(m opal.Model[AppState]) {
+	m.update(fn (mut st AppState) {
+		st.list_nonce++
 	})
 }

@@ -88,7 +88,7 @@ fn (l Lyre) body(mut cx opal.Cx) opal.View {
 	})
 	st := m.get()
 	handle := cx.app_handle()
-	entries := visible_entries(st)
+	entries, list_err := visible_entries(st)
 	focused := focused_entry(st, entries) or { fsmodel.Entry{} }
 	have_focus := entries.len > 0
 
@@ -96,15 +96,14 @@ fn (l Lyre) body(mut cx opal.Cx) opal.View {
 	if st.nav_open {
 		body_row << rail(m, st)
 	}
-	body_row << listing(m, st, entries)
+	body_row << listing(m, st, entries, list_err)
 	if st.preview_on {
 		body_row << preview_pane(m, focused, have_focus)
 	}
 	mut root := opal.vstack([
 		tab_strip(m, st, handle),
-		address_row(m, st, handle),
+		address_row(m, st),
 		command_bar(m, st, entries),
-		editor_bar(m, st),
 		conflict_bar(m, st),
 		opal.hstack(body_row, spacing: 0).frame(max_height: opal.inf),
 		status_bar(m, st, entries),
@@ -112,6 +111,14 @@ fn (l Lyre) body(mut cx opal.Cx) opal.View {
 		.theme(lyre_theme())
 	root = root.focusable().on_key(key_handler(m, entries))
 	if st.menu != '' {
+		// Opal's tap dispatch does not stop at the topmost handler: the
+		// TapMod bridge never stops propagation (the key bridge does), so
+		// a menu item's tap also fires whatever control lies under the
+		// panel. New > Folder over the rail navigated Home; a Sort item
+		// over the header also toggled the sort. Menus are modal in the
+		// original, so while one is open the window under it is disabled,
+		// which keeps its tap handlers from registering at all.
+		root = root.disabled(true)
 		return opal.zstack([root, menu_layer(m, st, entries)])
 	}
 	return root
@@ -157,11 +164,12 @@ fn tab_strip(m opal.Model[AppState], st &AppState, handle opal.AppHandle) opal.V
 	close_btn := hoverable(m, opal.vstack([
 		glyph_view('close', 11, col(hex_secondary)),
 	], spacing: 0).frame(width: 22, height: 22).corner_radius(4)
-		.background(wash(st, 'tab-close')).on_tap(fn [m] () {
-		m.update(fn (mut s AppState) {
-			s.status = 'This port keeps one tab; close the window to leave'
-		})
-	}), 'tab-close')
+		.background(wash(st, 'tab-close')).accessibility_label('Close tab')
+		.on_tap(fn [m] () {
+			m.update(fn (mut s AppState) {
+				s.status = 'This port keeps one tab; close the window to leave'
+			})
+		}), 'tab-close')
 	tab := opal.hstack([
 		mark,
 		opal.text(name).font_size(12).foreground(col(hex_text)).line_limit(1)
@@ -172,13 +180,14 @@ fn tab_strip(m opal.Model[AppState], st &AppState, handle opal.AppHandle) opal.V
 	new_tab := hoverable(m, opal.vstack([
 		opal.text('+').font_size(16).foreground(col(hex_secondary)),
 	], spacing: 0).frame(width: 30, height: 30).corner_radius(4)
-		.background(wash(st, 'tab-new')).on_tap(fn [m, handle] () {
-		handle.pick_folder('Open folder', fn [m] (path string) {
-			if path != '' {
-				act_navigate(m, path)
-			}
-		})
-	}), 'tab-new')
+		.background(wash(st, 'tab-new')).accessibility_label('Open folder')
+		.on_tap(fn [m, handle] () {
+			handle.pick_folder('Open folder', fn [m] (path string) {
+				if path != '' {
+					act_navigate(m, path)
+				}
+			})
+		}), 'tab-new')
 	return opal.hstack([
 		tab,
 		new_tab,
@@ -202,35 +211,45 @@ fn tab_strip(m opal.Model[AppState], st &AppState, handle opal.AppHandle) opal.V
 }
 
 fn win_button(m opal.Model[AppState], st &AppState, glyph string, id string, action fn ()) opal.View {
+	label := match glyph {
+		'min' { 'Minimize' }
+		'max' { 'Maximize' }
+		else { glyph }
+	}
 	return hoverable(m, opal.vstack([
 		glyph_view(glyph, 13, col(hex_secondary)),
 	], spacing: 0).frame(width: 46, height: 38).background(wash(st, id))
+		.accessibility_label(label)
 		.on_tap(action), id)
 }
 
 fn win_close_button(m opal.Model[AppState], st &AppState, handle opal.AppHandle) opal.View {
-	bg := if st.hover == 'win-close' { opal.rgb(0xe81123) } else { clear_col() }
+	bg := if st.hover == 'win-close' { opal.rgb(0xc42b1c) } else { clear_col() }
 	return hoverable(m, opal.vstack([
 		glyph_view('close', 13, col(hex_secondary)),
 	], spacing: 0).frame(width: 46, height: 38).background(bg)
+		.accessibility_label('Close window')
 		.on_tap(fn [handle] () {
 			handle.close_window()
 		}), 'win-close')
 }
 
-fn address_row(m opal.Model[AppState], st &AppState, handle opal.AppHandle) opal.View {
+fn address_row(m opal.Model[AppState], st &AppState) opal.View {
+	// The row ends at the search field, as the original's does. An earlier
+	// version of the port added an open-folder button after the search
+	// field; it duplicated the tab strip's folder picker, so it is gone.
 	return opal.hstack([
-		nav_button(m, st, 'back', 'nav-back', st.nav.can_back(), fn [m] () {
+		nav_button(m, st, 'back', 'Back', 'nav-back', st.nav.can_back(), fn [m] () {
 			act_back(m)
 		}),
-		nav_button(m, st, 'forward', 'nav-fwd', st.nav.can_forward(), fn [m] () {
+		nav_button(m, st, 'forward', 'Forward', 'nav-fwd', st.nav.can_forward(), fn [m] () {
 			act_forward(m)
 		}),
-		nav_button(m, st, 'up', 'nav-up', fsmodel.parent_of(st.nav.current) != st.nav.current,
+		nav_button(m, st, 'up', 'Up', 'nav-up', fsmodel.parent_of(st.nav.current) != st.nav.current,
 			fn [m] () {
 				act_up(m)
 			}),
-		nav_button(m, st, 'refresh', 'nav-refresh', true, fn [m] () {
+		nav_button(m, st, 'refresh', 'Refresh', 'nav-refresh', true, fn [m] () {
 			m.update(fn (mut s AppState) {
 				s.status = 'Refreshed'
 			})
@@ -239,22 +258,16 @@ fn address_row(m opal.Model[AppState], st &AppState, handle opal.AppHandle) opal
 		breadcrumb(m, st),
 		opal.empty().frame(width: 6),
 		search_field(m, st),
-		nav_button(m, st, 'folder', 'nav-open', true, fn [m, handle] () {
-			handle.pick_folder('Open folder', fn [m] (path string) {
-				if path != '' {
-					act_navigate(m, path)
-				}
-			})
-		}),
 	], spacing: 4).padding_xy(10, 8).frame(height: 46, max_width: opal.inf)
 		.background(col(hex_toolbar))
 }
 
-fn nav_button(m opal.Model[AppState], st &AppState, glyph string, id string, enabled bool, action fn ()) opal.View {
+fn nav_button(m opal.Model[AppState], st &AppState, glyph string, label string, id string, enabled bool, action fn ()) opal.View {
 	ink := if enabled { col(hex_secondary) } else { col(hex_disabled) }
 	mut inner := opal.vstack([glyph_view(glyph, 15, ink)], spacing: 0)
 		.frame(width: 30, height: 30).corner_radius(4)
 		.background(if enabled { wash(st, id) } else { clear_col() })
+		.accessibility_label(label)
 	if enabled {
 		inner = hoverable(m, inner.on_tap(action), id)
 	}
@@ -287,7 +300,7 @@ fn crumb_segments(path string) []Crumb {
 fn breadcrumb(m opal.Model[AppState], st &AppState) opal.View {
 	if st.mode == 4 {
 		return opal.hstack([
-			glyph_view('monitor', 15, col(hex_secondary)),
+			glyph_view('thispc', 15, col(hex_secondary)),
 			opal.text_field('Path', opal.bind(m, 'path_text')).frame(max_width: opal.inf),
 			quiet_button(m, st, 'Go', 'crumb-go', fn [m] () {
 				act_go(m)
@@ -296,8 +309,15 @@ fn breadcrumb(m opal.Model[AppState], st &AppState) opal.View {
 			.background(col(hex_field)).corner_radius(4).border(col(hex_field_line), 1)
 	}
 	mut items := []opal.View{}
-	items << glyph_view('monitor', 15, col(hex_secondary))
-	for c in crumb_segments(st.nav.current) {
+	items << glyph_view('thispc', 15, col(hex_secondary))
+	// Past five segments the original folds the middle away: the root, a
+	// "…" crumb that opens the path editor, and the last three segments.
+	mut segs := crumb_segments(st.nav.current)
+	folded := segs.len > 5
+	if folded {
+		segs = [segs[0], segs[segs.len - 3], segs[segs.len - 2], segs[segs.len - 1]]
+	}
+	for i, c in segs {
 		items << glyph_view('chev_r', 10, col(hex_tertiary))
 		id := 'crumb:${c.path}'
 		items << hoverable(m, opal.vstack([
@@ -306,6 +326,18 @@ fn breadcrumb(m opal.Model[AppState], st &AppState) opal.View {
 			.background(wash(st, id)).on_tap(fn [m, c] () {
 			act_navigate(m, c.path)
 		}), id)
+		if folded && i == 0 {
+			items << glyph_view('chev_r', 10, col(hex_tertiary))
+			items << hoverable(m, opal.vstack([
+				opal.text('…').font_size(14).foreground(col(hex_text)),
+			], spacing: 0).padding_xy(4, 0).frame(height: 22).corner_radius(3)
+				.background(wash(st, 'crumb:fold')).on_tap(fn [m] () {
+				m.update(fn (mut s AppState) {
+					s.mode = 4
+					s.path_text = s.nav.current
+				})
+			}), 'crumb:fold')
+		}
 	}
 	// The blank space right of the crumbs opens the path editor, as a click
 	// on the empty field does in Explorer and in the Rust build. It is its
@@ -357,9 +389,9 @@ fn command_bar(m opal.Model[AppState], st &AppState, entries []fsmodel.Entry) op
 		act_trash(m, entries)
 	})
 	items << vsep()
-	items << cmd_menu_button(m, st, '', 'Sort', 'cmd-sort', 'sort')
-	items << cmd_menu_button(m, st, '', 'View', 'cmd-view', 'view')
-	items << cmd_menu_button(m, st, '', 'Filter', 'cmd-filter', 'filter')
+	items << cmd_menu_button(m, st, 'sort', 'Sort', 'cmd-sort', 'sort')
+	items << cmd_menu_button(m, st, 'view', 'View', 'cmd-view', 'view')
+	items << cmd_menu_button(m, st, 'filter', 'Filter', 'cmd-filter', 'filter')
 	items << vsep()
 	items << cmd_icon_button(m, st, 'more', 'cmd-more', true, fn [m] () {
 		m.update(fn (mut s AppState) {
@@ -386,9 +418,21 @@ fn vsep() opal.View {
 
 fn cmd_icon_button(m opal.Model[AppState], st &AppState, glyph string, id string, enabled bool, action fn ()) opal.View {
 	ink := if enabled { col(hex_secondary) } else { col(hex_disabled) }
+	// Icon-only controls still need a name a screen reader can speak.
+	label := match glyph {
+		'cut' { 'Cut' }
+		'copy' { 'Copy' }
+		'paste' { 'Paste' }
+		'rename' { 'Rename' }
+		'share' { 'Share' }
+		'trash' { 'Delete' }
+		'more' { 'More' }
+		else { glyph }
+	}
 	mut inner := opal.vstack([glyph_view(glyph, 17, ink)], spacing: 0)
 		.frame(width: 32, height: 32).corner_radius(4)
 		.background(if enabled { wash(st, id) } else { clear_col() })
+		.accessibility_label(label)
 	if enabled {
 		inner = hoverable(m, inner.on_tap(action), id)
 	}
@@ -638,40 +682,25 @@ fn more_menu_rows(m opal.Model[AppState], st &AppState, entries []fsmodel.Entry)
 
 // toggle_button is a labelled command-bar button that sits lit while its
 // state is on, the way the Rust build lights Details when the pane shows.
+// It carries the Details glyph beside the label, as the original's does.
 fn toggle_button(m opal.Model[AppState], st &AppState, label string, id string, on bool, action fn ()) opal.View {
 	bg := if on { col(hex_rail_sel) } else { wash(st, id) }
 	mut inner := opal.hstack([
+		glyph_view('details', 16, col(hex_secondary)),
 		opal.text(label).font_size(14).foreground(col(hex_text)),
 	], spacing: 6).padding_xy(8, 0).frame(height: 32).corner_radius(4).background(bg)
 	inner = hoverable(m, inner.on_tap(action), id)
 	return inner
 }
 
-// quiet_button is a small text button for the editor and conflict bars.
+// quiet_button is a small text button for the conflict bar, the path
+// editor, and the listing's error state.
 fn quiet_button(m opal.Model[AppState], st &AppState, label string, id string, action fn ()) opal.View {
 	mut inner := opal.vstack([
 		opal.text(label).font_size(14).foreground(col(hex_text)),
 	], spacing: 0).padding_xy(10, 0).frame(height: 30).corner_radius(4).background(wash(st, id))
 	inner = hoverable(m, inner.on_tap(action), id)
 	return inner
-}
-
-fn editor_bar(m opal.Model[AppState], st &AppState) opal.View {
-	if st.mode != 2 {
-		return opal.empty()
-	}
-	label := 'New folder:'
-	return opal.hstack([
-		opal.text(label).font_size(14).foreground(col(hex_secondary)),
-		opal.text_field('Name', opal.bind(m, 'edit_text')).frame(max_width: opal.inf),
-		quiet_button(m, st, 'OK', 'edit-ok', fn [m] () {
-			act_confirm_edit(m)
-		}),
-		quiet_button(m, st, 'Cancel', 'edit-cancel', fn [m] () {
-			act_cancel_edit(m)
-		}),
-	], spacing: 6).padding_xy(10, 7).frame(height: 44, max_width: opal.inf)
-		.background(col(hex_toolbar))
 }
 
 fn conflict_bar(m opal.Model[AppState], st &AppState) opal.View {
@@ -728,12 +757,14 @@ fn rail(m opal.Model[AppState], st &AppState) opal.View {
 	// draws, and the volumes as indented leaves beneath it.
 	vol_active := st.nav.current == '/'
 	mut pc_children := []opal.View{}
+	// The expansion chevron leads the row in the original, ahead of the
+	// place glyph; the port once trailed it at the row's right end.
+	pc_children << glyph_view(if st.vol_open { 'chev_d' } else { 'chev_r' }, 9,
+		col(hex_tertiary))
 	pc_children << glyph_view('monitor', 16, col(hex_secondary))
 	pc_children << opal.text('This PC').font_size(14)
 		.foreground(if vol_active { col(hex_text) } else { col(hex_secondary) })
 		.frame(max_width: opal.inf, alignment: .leading)
-	pc_children << glyph_view(if st.vol_open { 'chev_d' } else { 'chev_r' }, 9,
-		col(hex_tertiary))
 	mut pc := opal.hstack(pc_children, spacing: 8).padding_xy(8, 0)
 		.frame(height: 28, max_width: opal.inf, alignment: .leading).corner_radius(4)
 		.background(if vol_active {
@@ -803,14 +834,16 @@ fn rail_leaf(m opal.Model[AppState], st &AppState, v fsmodel.Place) opal.View {
 // --------------------------------------------------------------- listing --
 
 fn header_cell(m opal.Model[AppState], st &AppState, label string, key int, width f32, right bool) opal.View {
-	mut label_text := label
+	// The sort indicator is a drawn chevron in the header's icon language,
+	// not a text arrow glyph riding in the label font.
+	mut parts := []opal.View{}
+	parts << opal.text(label).font_size(12).foreground(col(hex_secondary))
 	if st.sort_key == key {
-		label_text += if st.sort_asc { ' ↑' } else { ' ↓' }
+		parts << glyph_view(if st.sort_asc { 'chev_u' } else { 'chev_d' }, 10,
+			col(hex_secondary))
 	}
 	align := if right { opal.Alignment.trailing } else { opal.Alignment.leading }
-	mut cell := opal.hstack([
-		opal.text(label_text).font_size(12).foreground(col(hex_secondary)),
-	], spacing: 0).padding_edges(0, 8, 0, 12)
+	mut cell := opal.hstack(parts, spacing: 4).padding_edges(0, 8, 0, 12)
 	if width > 0 {
 		cell = cell.frame(width: width, height: 32, alignment: align)
 	} else {
@@ -830,10 +863,10 @@ fn col_sep() opal.View {
 
 // row_sep is the listing row's column divider: the same 8-wide slot as the
 // header's, with the softer hairline the Rust build draws inside rows.
-fn row_sep() opal.View {
+fn row_sep(h f32) opal.View {
 	return opal.vstack([
 		opal.empty().frame(width: 1, height: 16).background(col(hex_soft_line)),
-	], spacing: 0).frame(width: 8, height: 28)
+	], spacing: 0).frame(width: 8, height: h)
 }
 
 fn listing_header(m opal.Model[AppState], st &AppState) opal.View {
@@ -849,11 +882,46 @@ fn listing_header(m opal.Model[AppState], st &AppState) opal.View {
 	], spacing: 0).frame(height: 32, max_width: opal.inf)
 }
 
-fn listing(m opal.Model[AppState], st &AppState, entries []fsmodel.Entry) opal.View {
+// new_folder_row is the new-folder editor, sitting at the head of the
+// listing the way the original's in-place creation does. An earlier
+// version of the port edited the name in a bar above the listing that
+// shoved every row down when it appeared; rename already edited in its
+// row, and the two patterns are now the same one.
+fn new_folder_row(m opal.Model[AppState], st &AppState) opal.View {
+	row_h := if st.compact { f32(22) } else { f32(28) }
+	return opal.hstack([
+		opal.hstack([
+			kind_view(.folder, 16),
+			opal.text_field('Name', opal.bind(m, 'edit_text')).frame(max_width: opal.inf),
+		], spacing: 8).padding_edges(0, 8, 0, 12)
+			.frame(max_width: opal.inf, alignment: .leading),
+	], spacing: 0).frame(height: row_h, max_width: opal.inf, alignment: .leading)
+		.background(col(hex_row_sel))
+}
+
+fn listing(m opal.Model[AppState], st &AppState, entries []fsmodel.Entry, list_err string) opal.View {
 	mut parts := []opal.View{}
 	parts << listing_header(m, st)
 	parts << opal.empty().frame(height: 1, max_width: opal.inf).background(col(hex_line))
-	if entries.len == 0 {
+	if st.mode == 2 {
+		parts << new_folder_row(m, st)
+		parts << opal.empty().frame(height: 1, max_width: opal.inf)
+			.background(col(hex_soft_line))
+	}
+	if list_err != '' {
+		// A folder that cannot be read is an error state, never an empty
+		// folder: it says what failed and offers the retry.
+		parts << opal.vstack([
+			opal.spacer(),
+			opal.text('This folder could not be read').font_size(14)
+				.foreground(col(hex_text)),
+			opal.text(list_err).font_size(12).foreground(col(hex_tertiary)),
+			quiet_button(m, st, 'Try again', 'list-retry', fn [m] () {
+				act_retry_listing(m)
+			}),
+			opal.spacer(),
+		], spacing: 10).frame(max_width: opal.inf, max_height: opal.inf)
+	} else if entries.len == 0 {
 		msg := if st.query.trim_space() != '' {
 			'No items match your search'
 		} else {
@@ -865,7 +933,7 @@ fn listing(m opal.Model[AppState], st &AppState, entries []fsmodel.Entry) opal.V
 			opal.spacer(),
 		], spacing: 0).frame(max_width: opal.inf, max_height: opal.inf)
 	} else {
-		row_h := if st.compact { f32(24) } else { f32(28) }
+		row_h := if st.compact { f32(22) } else { f32(28) }
 		parts << opal.lazy_vstack(entries.len, row_h, fn [m, entries, st] (i int) opal.View {
 			return entry_row(m, st, entries[i], i)
 		})
@@ -884,18 +952,13 @@ fn entry_row(m opal.Model[AppState], st &AppState, e fsmodel.Entry, i int) opal.
 	} else {
 		wash(st, id)
 	}
-	name_col := if e.hidden && !selected && !focused {
-		col(hex_tertiary)
-	} else {
-		col(hex_text)
-	}
 	date := if e.modified > 0 {
 		time.unix(e.modified).custom_format('YYYY-MM-DD HH:mm')
 	} else {
 		''
 	}
 	size := if e.is_dir { '' } else { fsmodel.human_size(e.size) }
-	row_h := if st.compact { f32(24) } else { f32(28) }
+	row_h := if st.compact { f32(22) } else { f32(28) }
 	disp_name := if !st.show_ext && !e.is_dir {
 		fsmodel.strip_ext(e.name)
 	} else {
@@ -906,7 +969,7 @@ fn entry_row(m opal.Model[AppState], st &AppState, e fsmodel.Entry, i int) opal.
 	name_cell := if st.mode == 1 && st.edit_target == e.path {
 		opal.text_field('Name', opal.bind(m, 'edit_text')).frame(max_width: opal.inf)
 	} else {
-		opal.text(disp_name).font_size(14).foreground(name_col).line_limit(1)
+		opal.text(disp_name).font_size(14).foreground(col(hex_text)).line_limit(1)
 	}
 	mut row := opal.hstack([
 		opal.hstack([
@@ -914,29 +977,32 @@ fn entry_row(m opal.Model[AppState], st &AppState, e fsmodel.Entry, i int) opal.
 			name_cell,
 		], spacing: 8).padding_edges(0, 8, 0, 12)
 			.frame(max_width: opal.inf, alignment: .leading).clip(),
-		row_sep(),
+		row_sep(row_h),
 		opal.hstack([
 			opal.text(date).font_size(14).foreground(col(hex_secondary)).line_limit(1),
 		], spacing: 0).padding_edges(0, 8, 0, 12).frame(width: 140, alignment: .leading).clip(),
-		row_sep(),
+		row_sep(row_h),
 		opal.hstack([
 			opal.text(kind_label(kind)).font_size(14).foreground(col(hex_secondary)).line_limit(1),
 		], spacing: 0).padding_edges(0, 8, 0, 12).frame(width: 120, alignment: .leading).clip(),
-		row_sep(),
+		row_sep(row_h),
 		opal.hstack([
 			opal.text(size).font_size(14).foreground(col(hex_secondary)).line_limit(1),
 		], spacing: 0).padding_edges(0, 12, 0, 8).frame(width: 80, alignment: .trailing).clip(),
-		row_sep(),
+		row_sep(row_h),
 	], spacing: 0).frame(height: row_h, max_width: opal.inf, alignment: .leading).background(bg)
 	if focused && selected {
 		row = row.border(col(hex_focus_line), 1)
 	}
-	if e.hidden && !selected && !focused {
-		row = row.opacity(0.55)
-	}
+	// Hidden entries render like any other row in the shipped build's
+	// details view. The port once greyed the name and faded the row on
+	// top of each other, which DESIGN.md's earlier-build spec suggested
+	// and the shipped build does not do; the double treatment also put
+	// the name under the contrast floor.
 	if st.clip_cut && e.path in st.clip {
 		row = row.opacity(0.4)
 	}
+	row = row.accessibility_selected(selected)
 	row = hoverable(m, row.on_tap(fn [m, i, e] () {
 		act_tap(m, i, e)
 	}), id)
@@ -958,10 +1024,26 @@ fn preview_pane(m opal.Model[AppState], e fsmodel.Entry, have bool) opal.View {
 	kind := classify(e.name, e.is_dir)
 	mut items := []opal.View{}
 	// The thumbnail band: the image itself for an image, the entry's glyph
-	// at 64 for everything else, on the Rust build's thumbnail tone.
+	// at 64 for everything else, on the Rust build's thumbnail tone. The
+	// image is fitted inside the band at its own aspect, as the original
+	// fits it; Opal's image view only knows how to fill the frame it is
+	// given, so the fitted frame is computed from the image's dimensions
+	// (preview.image_size) and centred in the band. When the dimensions
+	// are not readable the band falls back to filling it.
 	if have && preview.is_image(e.path) {
+		mut thumb := opal.image(e.path, resizable: true).frame(width: 298, height: 210)
+		if iw, ih := preview.image_size(e.path) {
+			mut scale := f32(298) / f32(iw)
+			if f32(210) / f32(ih) < scale {
+				scale = f32(210) / f32(ih)
+			}
+			thumb = opal.image(e.path, resizable: true)
+				.frame(width: int(f32(iw) * scale), height: int(f32(ih) * scale))
+		}
 		items << opal.vstack([
-			opal.image(e.path, resizable: true).frame(width: 298, height: 210),
+			opal.spacer(),
+			opal.hstack([opal.spacer(), thumb, opal.spacer()], spacing: 0),
+			opal.spacer(),
 		], spacing: 0).frame(height: 210, max_width: opal.inf).background(col(hex_thumb_bg))
 	} else if have {
 		items << opal.vstack([
@@ -977,13 +1059,14 @@ fn preview_pane(m opal.Model[AppState], e fsmodel.Entry, have bool) opal.View {
 		items << opal.vstack([
 			opal.hstack([
 				kind_view(kind, 22),
-				opal.text(e.name).font_size(13).bold().foreground(col(hex_text))
+				opal.text(e.name).font_size(14).bold().foreground(col(hex_text))
 					.frame(max_width: opal.inf, alignment: .leading),
 			], spacing: 10),
 			hoverable(m, opal.hstack([
 				glyph_view('share', 14, col(hex_accent)),
 				opal.text('Share').font_size(12).foreground(col(hex_text)),
-			], spacing: 8).padding_xy(10, 0).frame(height: 30, alignment: .leading)
+			], spacing: 8).padding_xy(10, 0)
+				.frame(height: 30, max_width: opal.inf, alignment: .leading)
 				.corner_radius(4).background(col(hex_pill_off)).on_tap(fn [m] () {
 				m.update(fn (mut s AppState) {
 					s.status = 'Share is not implemented in this slice'
@@ -1075,6 +1158,7 @@ fn view_toggle(m opal.Model[AppState], st &AppState, glyph string, active bool) 
 		col(hex_tertiary)
 	})], spacing: 0).frame(width: 24, height: 18).corner_radius(3)
 		.background(if active { col(hex_rail_sel) } else { wash(st, id) })
+		.accessibility_label(if glyph == 'grid' { 'Grid view' } else { 'Details view' })
 	inner = hoverable(m, inner.on_tap(fn [m, glyph] () {
 		if glyph == 'grid' {
 			m.update(fn (mut s AppState) {
@@ -1234,6 +1318,22 @@ fn key_handler(m opal.Model[AppState], entries []fsmodel.Entry) fn (string, plat
 			}
 			'down' {
 				act_move_focus(m, entries, 1)
+				return true
+			}
+			'home' {
+				act_focus_edge(m, entries, false)
+				return true
+			}
+			'end' {
+				act_focus_edge(m, entries, true)
+				return true
+			}
+			'pageup' {
+				act_focus_page(m, entries, -1)
+				return true
+			}
+			'pagedown' {
+				act_focus_page(m, entries, 1)
 				return true
 			}
 			'escape' {

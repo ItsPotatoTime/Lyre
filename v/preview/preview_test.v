@@ -48,6 +48,42 @@ fn test_text_preview_rejects_binary_and_missing() {
 	assert text_preview(root, 8192, 10) == ''
 }
 
+fn test_image_size_reads_headers() {
+	root := os.join_path(os.temp_dir(), 'lyre_preview_imgsize')
+	os.rmdir_all(root) or {}
+	os.mkdir_all(root) or { panic(err) }
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	// A PNG signature plus an IHDR carrying 880x560.
+	mut png := []u8{len: 33}
+	png[0] = 0x89
+	png[1] = `P`
+	png[2] = `N`
+	png[3] = `G`
+	png[18] = 0x03
+	png[19] = 0x70 // width 880, big-endian at offset 16
+	png[22] = 0x02
+	png[23] = 0x30 // height 560, big-endian at offset 20
+	p := os.join_path(root, 'a.png')
+	os.write_bytes(p, png) or { panic(err) }
+	w, h := image_size(p) or { panic('png size not read') }
+	assert w == 880
+	assert h == 560
+	// A GIF header carrying 24x18, little-endian.
+	g := os.join_path(root, 'b.gif')
+	os.write_bytes(g, [u8(`G`), `I`, `F`, `8`, `9`, `a`, 24, 0, 18, 0]) or { panic(err) }
+	gw, gh := image_size(g) or { panic('gif size not read') }
+	assert gw == 24
+	assert gh == 18
+	// Not an image, a missing file, and a directory all give none.
+	t := os.join_path(root, 'c.txt')
+	os.write_file(t, 'plain text') or { panic(err) }
+	assert image_size(t) == none
+	assert image_size(os.join_path(root, 'nope.png')) == none
+	assert image_size(root) == none
+}
+
 fn test_text_preview_never_opens_a_fifo() {
 	root := os.join_path(os.temp_dir(), 'lyre_preview_fifo')
 	os.rmdir_all(root) or {}

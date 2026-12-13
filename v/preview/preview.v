@@ -88,6 +88,101 @@ pub fn type_label(path string, is_dir bool) string {
 	}
 }
 
+fn be16(b []u8, off int) int {
+	return (int(b[off]) << 8) | int(b[off + 1])
+}
+
+fn be32(b []u8, off int) int {
+	return (int(b[off]) << 24) | (int(b[off + 1]) << 16) | (int(b[off + 2]) << 8) | int(b[off + 3])
+}
+
+fn le16(b []u8, off int) int {
+	return int(b[off]) | (int(b[off + 1]) << 8)
+}
+
+fn le32(b []u8, off int) int {
+	return int(b[off]) | (int(b[off + 1]) << 8) | (int(b[off + 2]) << 16) | (int(b[off + 3]) << 24)
+}
+
+// image_size returns an image file's pixel dimensions from its header, or
+// none when the format is not one this reads, the dimensions are not in
+// the part read, or the file is not a regular file. It exists so the
+// preview pane can fit an image inside its band at the right aspect
+// instead of stretching it to fill. The guards mirror text_preview's: the
+// type is checked with lstat before anything is opened, only regular
+// files pass, and at most 64 KB are read (a JPEG's frame header can sit
+// behind comment and application segments, but not far).
+pub fn image_size(path string) ?(int, int) {
+	st := os.lstat(path) or { return none }
+	if st.get_filetype() != .regular {
+		return none
+	}
+	mut f := os.open(path) or { return none }
+	defer {
+		f.close()
+	}
+	buf := f.read_bytes(65536)
+	if buf.len >= 24 && buf[0] == 0x89 && buf[1] == `P` && buf[2] == `N` && buf[3] == `G` {
+		w, h := be32(buf, 16), be32(buf, 20)
+		if w > 0 && h > 0 {
+			return w, h
+		}
+		return none
+	}
+	if buf.len >= 10 && buf[0] == `G` && buf[1] == `I` && buf[2] == `F` && buf[3] == `8` {
+		w, h := le16(buf, 6), le16(buf, 8)
+		if w > 0 && h > 0 {
+			return w, h
+		}
+		return none
+	}
+	if buf.len >= 26 && buf[0] == `B` && buf[1] == `M` {
+		w := le32(buf, 18)
+		mut h := le32(buf, 22)
+		if h < 0 {
+			h = -h // a negative BMP height is a top-down bitmap
+		}
+		if w > 0 && h > 0 {
+			return w, h
+		}
+		return none
+	}
+	if buf.len >= 30 && buf[0] == `R` && buf[1] == `I` && buf[2] == `F` && buf[3] == `F`
+		&& buf[8] == `W` && buf[9] == `E` && buf[10] == `B` && buf[11] == `P`
+		&& buf[12] == `V` && buf[13] == `P` && buf[14] == `8` && buf[15] == `X` {
+		// The VP8X header stores the canvas size minus one, in 24 bits.
+		w := (int(buf[24]) | (int(buf[25]) << 8) | (int(buf[26]) << 16)) + 1
+		h := (int(buf[27]) | (int(buf[28]) << 8) | (int(buf[29]) << 16)) + 1
+		return w, h
+	}
+	if buf.len >= 4 && buf[0] == 0xFF && buf[1] == 0xD8 {
+		// JPEG: walk the segments to a start-of-frame marker, which
+		// carries the frame's height and width.
+		mut p := 2
+		for p + 9 < buf.len {
+			if buf[p] != 0xFF {
+				return none
+			}
+			marker := buf[p + 1]
+			if marker in [u8(0xC0), 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD,
+				0xCE, 0xCF] {
+				h, w := be16(buf, p + 5), be16(buf, p + 7)
+				if w > 0 && h > 0 {
+					return w, h
+				}
+				return none
+			}
+			if marker == 0x01 || (marker >= 0xD0 && marker <= 0xD9) {
+				p += 2 // these markers carry no length field
+			} else {
+				p += 2 + be16(buf, p + 2)
+			}
+		}
+		return none
+	}
+	return none
+}
+
 // text_preview returns up to max_lines lines from the start of a regular
 // text file, or '' when the file is not one this should show: not regular
 // (FIFO, device, socket, directory), unreadable, or binary (a NUL byte in

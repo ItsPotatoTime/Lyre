@@ -140,23 +140,30 @@ fn kind_view(k Kind, size f32) opal.View {
 fn draw_glyph(mut p opal.Painter, b opal.Bounds, name string, ink opal.Color) {
 	match name {
 		'back' {
-			pline(mut p, b, [[15.0, 5.0], [8.0, 12.0], [15.0, 19.0]], 1.6, ink)
+			// The original draws a full arrow, shaft and head, not a bare
+			// chevron.
+			line(mut p, b, 20, 12, 5, 12, 1.6, ink)
+			pline(mut p, b, [[11.0, 6.0], [5.0, 12.0], [11.0, 18.0]], 1.6, ink)
 		}
 		'forward' {
-			pline(mut p, b, [[9.0, 5.0], [16.0, 12.0], [9.0, 19.0]], 1.6, ink)
+			line(mut p, b, 4, 12, 19, 12, 1.6, ink)
+			pline(mut p, b, [[13.0, 6.0], [19.0, 12.0], [13.0, 18.0]], 1.6, ink)
 		}
 		'up' {
-			line(mut p, b, 12, 20, 12, 5, 1.6, ink)
-			pline(mut p, b, [[5.5, 11.0], [12.0, 4.5], [18.5, 11.0]], 1.6, ink)
+			line(mut p, b, 12, 20, 12, 4, 1.6, ink)
+			pline(mut p, b, [[6.0, 10.0], [12.0, 4.0], [18.0, 10.0]], 1.6, ink)
 		}
 		'refresh' {
+			// The original sweeps a radius-7 arc from -60 degrees
+			// through 330 degrees and fills a small triangle head at
+			// the arc's end, at the top of the circle.
 			mut raw := [][]f32{}
-			for i in 0 .. 12 {
-				a := -0.5 + 4.4 * f32(i) / 11
-				raw << [12.0 + 7.5 * f32(math.cos(a)), 12.0 + 7.5 * f32(math.sin(a))]
+			for i in 0 .. 25 {
+				a := (-60.0 + 330.0 * f32(i) / 24.0) * math.pi / 180.0
+				raw << [12.0 + 7.0 * f32(math.cos(a)), 12.0 + 7.0 * f32(math.sin(a))]
 			}
 			pline(mut p, b, raw, 1.6, ink)
-			pline(mut p, b, [[19.5, 5.5], [19.8, 10.5], [14.8, 9.8]], 1.6, ink)
+			poly(mut p, b, [[15.4, 5.6], [10.8, 2.1], [11.6, 8.0]], ink)
 		}
 		'chev_r' {
 			pline(mut p, b, [[9.0, 6.0], [15.0, 12.0], [9.0, 18.0]], 1.6, ink)
@@ -164,64 +171,110 @@ fn draw_glyph(mut p opal.Painter, b opal.Bounds, name string, ink opal.Color) {
 		'chev_d' {
 			pline(mut p, b, [[6.0, 9.0], [12.0, 15.0], [18.0, 9.0]], 1.6, ink)
 		}
+		'chev_u' {
+			pline(mut p, b, [[6.0, 15.0], [12.0, 9.0], [18.0, 15.0]], 1.6, ink)
+		}
+		'thispc' {
+			// The address bar's leading mark in the original is a stroked
+			// outline monitor in the secondary ink, not the filled place
+			// glyph the rail uses.
+			pline(mut p, b, [[3.0, 5.0], [21.0, 5.0], [21.0, 16.0], [3.0, 16.0], [3.0, 5.0]], 1.5, ink)
+			line(mut p, b, 12, 16, 12, 20, 1.5, ink)
+			line(mut p, b, 8, 20, 16, 20, 1.5, ink)
+		}
 		'folder' {
 			pline(mut p, b, [[3.0, 6.0], [9.5, 6.0], [12.0, 8.5], [21.0, 8.5], [21.0, 19.0],
 				[3.0, 19.0], [3.0, 6.0]], 1.5, ink)
 		}
 		'search' {
 			ring(mut p, b, 10.5, 10.5, 6.0, 1.6, ink)
-			line(mut p, b, 15, 15, 20, 20, 1.8, ink)
+			line(mut p, b, 15, 15, 20, 20, 1.6, ink)
 		}
 		'new' {
-			line(mut p, b, 12, 5, 12, 19, 1.8, ink)
-			line(mut p, b, 5, 12, 19, 12, 1.8, ink)
+			// The original's New mark is a plus inside a circle, not a
+			// bare plus.
+			ring(mut p, b, 12, 12, 8, 1.5, ink)
+			line(mut p, b, 12, 8, 12, 16, 1.5, ink)
+			line(mut p, b, 8, 12, 16, 12, 1.5, ink)
 		}
 		'cut' {
+			// The original's scissors: both finger rings sit side by
+			// side along the bottom and the blades cross above them.
 			ring(mut p, b, 7, 17, 2.4, 1.4, ink)
-			ring(mut p, b, 7, 7, 2.4, 1.4, ink)
-			line(mut p, b, 9.2, 15.2, 20, 5.5, 1.4, ink)
-			line(mut p, b, 9.2, 8.8, 20, 18.5, 1.4, ink)
+			ring(mut p, b, 17, 17, 2.4, 1.4, ink)
+			line(mut p, b, 9, 6, 16, 18, 1.4, ink)
+			line(mut p, b, 15, 6, 8, 18, 1.4, ink)
 		}
 		'copy' {
-			srect(mut p, b, 8.5, 8.5, 11, 12.5, 1.5, 1.5, ink)
-			srect(mut p, b, 4, 3.5, 11, 12.5, 1.5, 1.5, ink)
+			// The original draws the front sheet in full and only the
+			// top and right edges of the sheet behind it, offset up
+			// and to the right, all with square corners.
+			srect(mut p, b, 4, 8, 10, 12, 0, 1.5, ink)
+			pline(mut p, b, [[8.0, 4.0], [20.0, 4.0], [20.0, 16.0]], 1.5, ink)
 		}
 		'paste' {
-			srect(mut p, b, 5.5, 4.5, 13, 16.5, 1.5, 1.5, ink)
-			rect(mut p, b, 9, 2.5, 6, 3.6, 1.2, ink)
+			// The original's clipboard: a square board, a short stroked
+			// line for the clip above its top edge, and one ruled line
+			// inside. No filled tab.
+			srect(mut p, b, 5, 6, 14, 14, 0, 1.5, ink)
+			line(mut p, b, 9, 3, 15, 3, 1.5, ink)
+			line(mut p, b, 9, 11, 15, 11, 1.5, ink)
 		}
 		'rename' {
-			pline(mut p, b, [[4.5, 19.5], [5.5, 14.5], [15.5, 4.5], [19.5, 8.5], [9.5, 18.5],
-				[4.5, 19.5]], 1.5, ink)
-			line(mut p, b, 13.5, 6.5, 17.5, 10.5, 1.5, ink)
+			// The original's Rename mark is not a pencil: it is the
+			// name field itself, a rectangle with a single text line
+			// inside.
+			srect(mut p, b, 4, 5, 16, 14, 0, 1.5, ink)
+			line(mut p, b, 8, 12, 16, 12, 1.5, ink)
 		}
 		'trash' {
-			line(mut p, b, 4, 6.5, 20, 6.5, 1.6, ink)
-			pline(mut p, b, [[6, 6.5], [7.5, 20], [16.5, 20], [18, 6.5]], 1.5, ink)
-			rect(mut p, b, 9.8, 3.2, 4.4, 2.2, 1, ink)
-			line(mut p, b, 10, 10.5, 10.4, 16.5, 1.4, ink)
-			line(mut p, b, 14, 10.5, 13.6, 16.5, 1.4, ink)
+			// The original's bin: a flat lid line with no handle, a
+			// body that tapers to the base, and two straight inner
+			// lines.
+			line(mut p, b, 4, 6, 20, 6, 1.5, ink)
+			pline(mut p, b, [[6.0, 6.0], [7.0, 20.0], [17.0, 20.0], [18.0, 6.0]], 1.5, ink)
+			line(mut p, b, 10, 10, 10, 17, 1.5, ink)
+			line(mut p, b, 14, 10, 14, 17, 1.5, ink)
 		}
 		'share' {
-			pline(mut p, b, [[5, 10.5], [5, 20], [19, 20], [19, 10.5]], 1.5, ink)
-			line(mut p, b, 10.5, 13.5, 18.5, 5, 1.6, ink)
-			pline(mut p, b, [[13.2, 4.8], [18.8, 4.8], [18.8, 10.4]], 1.6, ink)
+			// The original's Share mark: an open tray and an arrow
+			// rising straight up out of it, not the diagonal export
+			// arrow. The same geometry serves the pane's Share pill
+			// (the original's ShareSmall is identical).
+			pline(mut p, b, [[4.0, 10.0], [4.0, 20.0], [20.0, 20.0], [20.0, 10.0]], 1.5, ink)
+			line(mut p, b, 12, 4, 12, 14, 1.5, ink)
+			pline(mut p, b, [[9.0, 7.0], [12.0, 4.0], [15.0, 7.0]], 1.5, ink)
 		}
 		'sort' {
-			line(mut p, b, 4, 6.5, 14, 6.5, 1.6, ink)
-			line(mut p, b, 4, 12, 11, 12, 1.6, ink)
-			line(mut p, b, 4, 17.5, 8, 17.5, 1.6, ink)
-			line(mut p, b, 17.5, 5, 17.5, 16, 1.6, ink)
-			pline(mut p, b, [[14.5, 13.5], [17.5, 17], [20.5, 13.5]], 1.6, ink)
+			// The original's Sort mark is a pair of arrows, one up and
+			// one down, not ruled lines with a caret.
+			pline(mut p, b, [[7.0, 19.0], [7.0, 5.0], [4.0, 8.0], [7.0, 5.0], [10.0, 8.0]],
+				1.5, ink)
+			pline(mut p, b, [[17.0, 5.0], [17.0, 19.0], [14.0, 16.0], [17.0, 19.0], [20.0, 16.0]], 1.5, ink)
+		}
+		'view' {
+			// Two small squares with ruled lines, the original's View
+			// mark.
+			srect(mut p, b, 4, 5, 4, 4, 0, 1.5, ink)
+			line(mut p, b, 11, 7, 20, 7, 1.5, ink)
+			srect(mut p, b, 4, 14, 4, 4, 0, 1.5, ink)
+			line(mut p, b, 11, 16, 20, 16, 1.5, ink)
+		}
+		'filter' {
+			// The original's Filter mark is a filled funnel.
+			poly(mut p, b, [[3.0, 5.0], [21.0, 5.0], [14.0, 13.0], [14.0, 20.0], [10.0, 18.0],
+				[10.0, 13.0]], ink)
 		}
 		'more' {
-			circ(mut p, b, 5, 12, 1.7, ink)
-			circ(mut p, b, 12, 12, 1.7, ink)
-			circ(mut p, b, 19, 12, 1.7, ink)
+			circ(mut p, b, 5, 12, 1.6, ink)
+			circ(mut p, b, 12, 12, 1.6, ink)
+			circ(mut p, b, 19, 12, 1.6, ink)
 		}
 		'details' {
-			srect(mut p, b, 3.5, 5, 17, 14, 1.5, 1.5, ink)
-			rect(mut p, b, 14.5, 5, 6, 14, 0, ink)
+			// The original draws the window outline and a stroked
+			// divider at x=14; the sidebar is not a filled panel.
+			srect(mut p, b, 3, 5, 18, 14, 0, 1.5, ink)
+			line(mut p, b, 14, 5, 14, 19, 1.5, ink)
 		}
 		'grid' {
 			srect(mut p, b, 4, 4, 7, 7, 1.2, 1.5, ink)
@@ -282,14 +335,16 @@ fn draw_glyph(mut p opal.Painter, b opal.Bounds, name string, ink opal.Color) {
 			poly(mut p, b, [[10.0, 8.0], [18.0, 12.0], [10.0, 16.0]], opal.rgb(0xffffff))
 		}
 		'close' {
-			line(mut p, b, 5, 5, 19, 19, 1.5, ink)
-			line(mut p, b, 19, 5, 5, 19, 1.5, ink)
+			// The original's Close cross spans 6..18 of the grid at
+			// both the tab (11) and window (13) sizes.
+			line(mut p, b, 6, 6, 18, 18, 1.5, ink)
+			line(mut p, b, 18, 6, 6, 18, 1.5, ink)
 		}
 		'min' {
-			line(mut p, b, 5, 12, 19, 12, 1.5, ink)
+			line(mut p, b, 6, 12, 18, 12, 1.5, ink)
 		}
 		'max' {
-			pline(mut p, b, [[5.5, 5.5], [18.5, 5.5], [18.5, 18.5], [5.5, 18.5], [5.5, 5.5]],
+			pline(mut p, b, [[6.0, 6.0], [18.0, 6.0], [18.0, 18.0], [6.0, 18.0], [6.0, 6.0]],
 				1.5, ink)
 		}
 		else {}

@@ -159,7 +159,9 @@ fn tab_strip(m opal.Model[AppState], st &AppState, handle opal.AppHandle) opal.V
 	mark := if is_home {
 		glyph_view('home', 16, col(hex_text))
 	} else {
-		kind_view(.folder, 16)
+		// The original marks a folder's tab with place_glyph's default
+		// arm, the globe on a stand, not with the folder glyph.
+		glyph_view('globe', 16, col(hex_text))
 	}
 	close_btn := hoverable(m, opal.vstack([
 		glyph_view('close', 11, col(hex_secondary)),
@@ -619,7 +621,7 @@ fn view_menu_rows(m opal.Model[AppState], st &AppState) []opal.View {
 		menu_item(m, st, 'List', 'list', '', false, fn [not_yet] () {
 			not_yet('List')
 		}),
-		menu_item(m, st, 'Tiles', 'details', '', false, fn [not_yet] () {
+		menu_item(m, st, 'Tiles', 'tiles', '', false, fn [not_yet] () {
 			not_yet('Tiles')
 		}),
 		menu_item(m, st, 'Large icons', 'grid', '', false, fn [not_yet] () {
@@ -909,7 +911,7 @@ fn new_folder_row(m opal.Model[AppState], st &AppState) opal.View {
 	row_h := if st.compact { f32(22) } else { f32(28) }
 	return opal.hstack([
 		opal.hstack([
-			kind_view(.folder, 16),
+			kind_view('', .folder, 16),
 			opal.text_field('Name', opal.bind(m, 'edit_text')).frame(max_width: opal.inf),
 		], spacing: 8).padding_edges(0, 8, 0, 12)
 			.frame(max_width: opal.inf, alignment: .leading),
@@ -991,7 +993,7 @@ fn entry_row(m opal.Model[AppState], st &AppState, e fsmodel.Entry, i int) opal.
 	}
 	mut row := opal.hstack([
 		opal.hstack([
-			kind_view(kind, 16),
+			kind_view(e.name, kind, 16),
 			name_cell,
 		], spacing: 8).padding_edges(0, 8, 0, 12)
 			.frame(max_width: opal.inf, alignment: .leading).clip(),
@@ -1066,7 +1068,7 @@ fn preview_pane(m opal.Model[AppState], e fsmodel.Entry, have bool) opal.View {
 	} else if have {
 		items << opal.vstack([
 			opal.spacer(),
-			kind_view(kind, 64),
+			kind_view(e.name, kind, 64),
 			opal.spacer(),
 		], spacing: 0).frame(height: 210, max_width: opal.inf).background(col(hex_thumb_bg))
 	} else {
@@ -1076,7 +1078,7 @@ fn preview_pane(m opal.Model[AppState], e fsmodel.Entry, have bool) opal.View {
 	if have {
 		items << opal.vstack([
 			opal.hstack([
-				kind_view(kind, 22),
+				kind_view(e.name, kind, 22),
 				opal.text(e.name).font_size(14).bold().foreground(col(hex_text))
 					.frame(max_width: opal.inf, alignment: .leading),
 			], spacing: 10),
@@ -1161,7 +1163,7 @@ fn status_bar(m opal.Model[AppState], st &AppState, entries []fsmodel.Entry) opa
 	items << opal.text(middle).font_size(12).foreground(middle_col)
 	items << opal.spacer()
 	items << opal.hstack([
-		view_toggle(m, st, 'list', true),
+		view_toggle(m, st, 'details', true),
 		view_toggle(m, st, 'grid', false),
 	], spacing: 1).padding_xy(2, 1).corner_radius(4).border(col(hex_line), 1)
 	return opal.hstack(items, spacing: 8).padding_xy(12, 0)

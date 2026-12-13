@@ -174,9 +174,14 @@ contain what was typed, ignoring case. It does not walk into subfolders; the
 search box does that. The first match is selected, so Enter opens it, the
 arrows move through the matches, and the matched letters are highlighted.
 
-Backspace takes a letter off (Ctrl+Backspace clears it all) and Escape closes the
-bar; either way the whole folder comes back with the found item still selected
+Backspace takes a letter off, Ctrl+Backspace clears it all, Ctrl+A selects the
+typed text so the next letter replaces it, and Escape closes the bar. When the
+bar closes the whole folder comes back with the found item still selected
 and scrolled to. A space toggles the focused item until something has been
 typed, and is part of the name after that. Leaving the folder, switching tabs
 or starting a search drops the filter. Quick Access, This PC, the Gallery and
 search results keep jumping to the first name that starts with what was typed.
+
+Backspace that empties the bar never carries on into going up a level: a held
+key, or more presses close behind, stop at the folder. Backspace goes up again
+once it has been left alone for a moment.

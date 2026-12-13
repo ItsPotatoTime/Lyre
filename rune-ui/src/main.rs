@@ -1009,6 +1009,12 @@ struct App {
     /// floating bar shows it; Escape or the last Backspace clears it, and
     /// leaving the folder drops it.
     quick_filter: String,
+    /// Ctrl+A selected the bar's text: the next letter replaces it and
+    /// Backspace clears it.
+    quick_filter_all: bool,
+    /// When Backspace last edited the bar, so the presses that empty it do not
+    /// run on into going up a level.
+    quick_filter_backspace_at: Option<Instant>,
     /// The window size in physical pixels that was last written to settings.
     /// `window_pending` is a size being dragged, which replaces it only once it
     /// has stopped changing.
@@ -3363,6 +3369,8 @@ fn init() -> App {
         type_ahead: String::new(),
         type_ahead_at: Instant::now(),
         quick_filter: String::new(),
+        quick_filter_all: false,
+        quick_filter_backspace_at: None,
         search_pending: None,
         search_cache: None,
         window_settled: (0, 0),
@@ -9400,6 +9408,7 @@ fn name_match(name: &str, needle: &str) -> Option<std::ops::Range<usize>> {
 /// deleted or copied unseen.
 fn set_quick_filter(s: &mut App, text: String, tx: &mut Tx) {
     s.quick_filter = text;
+    s.quick_filter_all = false;
     refresh_visible(s);
     match s.visible.first().copied() {
         Some(ei) => {
@@ -9421,12 +9430,18 @@ fn close_quick_filter(s: &mut App, tx: &mut Tx) {
 
 /// Drop the filter without moving anything, as leaving the folder does.
 fn end_quick_filter(s: &mut App) {
+    s.quick_filter_all = false;
     if s.quick_filter.is_empty() {
         return;
     }
     s.quick_filter.clear();
     refresh_visible(s);
 }
+
+/// How long after Backspace empties the filter bar a further Backspace is held
+/// back from going up a level: longer than a key's repeat delay and the gap
+/// between hurried presses.
+const QUICK_FILTER_BACKSPACE_HOLD: std::time::Duration = std::time::Duration::from_millis(700);
 
 /// Text that is typed rather than a shortcut: no Ctrl or Cmd, and off macOS no
 /// Alt alone. Ctrl+Alt together is AltGr on Windows and Linux, which types.
@@ -9464,9 +9479,22 @@ fn quick_filter_bar(s: &App, p: Paint) -> El {
         .min_w(0.0)
         .items_center()
         .gap(1.0)
-        .child(text(s.quick_filter.as_str()).font(UI_TEXT).color(p.text).truncate())
+        .child({
+            let t = text(s.quick_filter.as_str()).font(UI_TEXT).color(p.text).truncate();
+            // Ctrl+A shows the text selected, as a field does, so the next key
+            // visibly replaces it.
+            if s.quick_filter_all {
+                t.spans(vec![Span::new(0, s.quick_filter.len()).bg(p.accent.alpha(0.35), 1.0)])
+            } else {
+                t
+            }
+        })
         // A caret, so the bar reads as the place the typing goes.
-        .child(el().w(1.5).h(18.0).radius(1.0).fill(p.accent));
+        .child(if s.quick_filter_all {
+            el().key("quick-filter-caret-none")
+        } else {
+            el().key("quick-filter-caret").w(1.5).h(18.0).radius(1.0).fill(p.accent)
+        });
     let pill = style_panel(
         row()
             .key("quick-filter-pill")
@@ -10953,9 +10981,13 @@ fn handle_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if s.search_edit.focused {
         return false;
     }
-    // While the filter bar is up, Escape and Backspace edit it rather than
-    // clearing the selection or going up a level.
+    // While the filter bar is up, Escape, Backspace and Ctrl+A edit it rather
+    // than clearing the selection, going up a level or selecting every row.
     if quick_filter_active(s) {
+        if ev.is_command('a') {
+            s.quick_filter_all = true;
+            return true;
+        }
         match ev.key {
             Key::Escape => {
                 close_quick_filter(s, tx);
@@ -10963,11 +10995,12 @@ fn handle_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
             }
             Key::Backspace => {
                 let mut text = s.quick_filter.clone();
-                if ev.mods.ctrl || ev.mods.cmd {
+                if s.quick_filter_all || ev.mods.ctrl || ev.mods.cmd {
                     text.clear();
                 } else {
                     text.pop();
                 }
+                s.quick_filter_backspace_at = Some(Instant::now());
                 if text.is_empty() {
                     close_quick_filter(s, tx);
                 } else {
@@ -10977,6 +11010,22 @@ fn handle_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
             }
             _ => {}
         }
+        // Anything else (an arrow, Enter) leaves the text in place, unselected.
+        if typed_text(ev).is_none() {
+            s.quick_filter_all = false;
+        }
+    }
+    // Backspace emptied the bar a moment ago: a held key's repeats, or a few
+    // quick presses, stop at the empty bar instead of leaving the folder. Each
+    // one swallowed keeps the guard up, so only a pause lets Backspace go up.
+    if ev.key == Key::Backspace
+        && let Some(at) = s.quick_filter_backspace_at
+    {
+        if at.elapsed() < QUICK_FILTER_BACKSPACE_HOLD {
+            s.quick_filter_backspace_at = Some(Instant::now());
+            return true;
+        }
+        s.quick_filter_backspace_at = None;
     }
     if ev.is_command('l')
         || (ev.mods.alt && matches!(&ev.key, Key::Text(t) if t.eq_ignore_ascii_case("d")))
@@ -11119,7 +11168,7 @@ fn handle_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         && let Some(text) = typed_text(ev)
         && (text != " " || !s.quick_filter.is_empty())
     {
-        let mut next = s.quick_filter.clone();
+        let mut next = if s.quick_filter_all { String::new() } else { s.quick_filter.clone() };
         next.push_str(text);
         set_quick_filter(s, next, tx);
         return true;
@@ -16735,6 +16784,60 @@ mod bugfix_tests {
         new_tab(&mut s);
         assert!(s.quick_filter.is_empty());
         assert_eq!(s.tabs[0].visible.len(), 3);
+    }
+
+    #[test]
+    fn filter_bar_select_all_and_backspace_never_leave_the_folder() {
+        let key = |k: Key| KeyEvent { key: k, mods: Default::default() };
+        let typed = |t: &str| key(Key::Text(t.into()));
+        let ctrl_a = KeyEvent {
+            key: Key::Command('a'),
+            mods: rune::Mods { ctrl: !cfg!(target_os = "macos"), cmd: true, ..Default::default() },
+        };
+        let root = std::env::temp_dir();
+        assert!(root.parent().is_some());
+        let mut s = init();
+        s.view = View::Files;
+        s.root = root.clone();
+        s.keep_order = false;
+        s.groups.clear();
+        s.entries = vec![
+            make_test_entry("alpha.txt", "/x/alpha.txt", false, None),
+            make_test_entry("Beta.md", "/x/Beta.md", false, None),
+        ];
+        refresh_visible(&mut s);
+        let mut rt = rune::Runtime::new(init(), view, (800.0, 600.0), rune::Env::new(true, 1.0));
+        rt.update(|_, tx| {
+            // Ctrl+A selects the bar's text, not every row; a letter replaces it.
+            assert!(handle_key(&mut s, &typed("a"), tx));
+            assert!(handle_key(&mut s, &typed("l"), tx));
+            assert!(handle_key(&mut s, &ctrl_a, tx));
+            assert!(s.quick_filter_all);
+            assert_eq!(s.selected, vec![0], "the rows' selection is untouched");
+            assert!(handle_key(&mut s, &typed("b"), tx));
+            assert_eq!(s.quick_filter, "b");
+            assert!(!s.quick_filter_all);
+            assert_eq!(s.visible, vec![1]);
+
+            // Ctrl+A then Backspace clears the bar in one press.
+            assert!(handle_key(&mut s, &typed("e"), tx));
+            assert!(handle_key(&mut s, &ctrl_a, tx));
+            assert!(handle_key(&mut s, &key(Key::Backspace), tx));
+            assert!(s.quick_filter.is_empty());
+            assert_eq!(s.visible.len(), 2);
+
+            // Backspace pressed on past the empty bar stays in the folder.
+            for _ in 0..5 {
+                assert!(handle_key(&mut s, &key(Key::Backspace), tx));
+                assert_eq!(s.root, root);
+            }
+
+            // After a pause, Backspace goes up a level again.
+            s.quick_filter_backspace_at =
+                Some(Instant::now() - QUICK_FILTER_BACKSPACE_HOLD - std::time::Duration::from_millis(1));
+            assert!(handle_key(&mut s, &key(Key::Backspace), tx));
+            assert_ne!(s.root, root);
+        });
     }
 
     #[test]

@@ -800,29 +800,14 @@ fn drag_preview(s: &App, ei: usize) -> Option<osdrag::DragPreview> {
 }
 
 /// On macOS the OS runs the drag session (rune's drag_out), so the row offers
-/// its files there and hears the session's start and end; elsewhere these
-/// handlers are inert and the pointer drag owns the gesture.
+/// its files there and hears the session's start and end; elsewhere the
+/// pointer drag owns the gesture. Rune routes a press on an element with
+/// `drag_out` to the OS session wherever it can start one (Windows too) and
+/// never hands that element `on_drag`, so the row gets no `drag_out` at all
+/// off macOS: an inert one there kills every internal drag.
 fn os_drag_source(el: El, ei: usize) -> El {
-    el.drag_out(move |s: &App| {
-        if !cfg!(target_os = "macos") {
-            return None;
-        }
-        let mut item = rune::DragItem::new();
-        for p in drag_paths(s, ei) {
-            item = item.file(p);
-        }
-        Some(item.allow(rune::DragOperation::Move))
-    })
-    .on_drag_start(move |s: &mut App, _tx: &mut Tx| {
-        s.os_drag = Some(
-            drag_paths(s, ei)
-                .iter()
-                .map(|p| p.to_string_lossy().into_owned())
-                .collect(),
-        );
-    })
-    .on_drag_end(|s: &mut App, _outcome, _tx: &mut Tx| s.os_drag = None)
-    .on_drop_files(move |s: &mut App, files, tx: &mut Tx| {
+    let el = if cfg!(target_os = "macos") { os_drag_out(el, ei) } else { el };
+    el.on_drop_files(move |s: &mut App, files, tx: &mut Tx| {
         if !matches!(s.view, View::Files | View::Gallery) {
             return;
         }
@@ -840,6 +825,26 @@ fn os_drag_source(el: El, ei: usize) -> El {
         .or(Some(DropTarget::Background));
         take_drop(s, target, files, tx);
     })
+}
+
+/// The row as a macOS drag session's source.
+fn os_drag_out(el: El, ei: usize) -> El {
+    el.drag_out(move |s: &App| {
+        let mut item = rune::DragItem::new();
+        for p in drag_paths(s, ei) {
+            item = item.file(p);
+        }
+        Some(item.allow(rune::DragOperation::Move))
+    })
+    .on_drag_start(move |s: &mut App, _tx: &mut Tx| {
+        s.os_drag = Some(
+            drag_paths(s, ei)
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect(),
+        );
+    })
+    .on_drag_end(|s: &mut App, _outcome, _tx: &mut Tx| s.os_drag = None)
 }
 
 /// Where a drag would land: a folder path, a tab's folder, or the empty
@@ -14700,6 +14705,34 @@ mod click_tests {
         let band = rt.state.marquee.is_some();
         rt.pointer_up(x + 60.0, y + 20.0);
         assert!(band, "a press at {x},{y} in the empty space started nothing");
+    }
+
+    /// The reported bug: files could not be dragged at all on Windows. Rune
+    /// learned to start OS drags there, and a row's macOS-only `drag_out`
+    /// then claimed every press, so the row's own drag never ran. The test
+    /// runtime starts OS drags like a Windows or macOS window does.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn a_drag_from_a_file_row_starts_an_internal_drag() {
+        let mut rt = rune::Runtime::new(init(), view, (1000.0, 800.0), rune::Env::new(true, 1.0));
+        rt.state.rect_window.set([0.0, 0.0, 1000.0, 800.0]);
+        rt.update(|s, _tx| {
+            load(s, Fixture::Downloads);
+            s.mode = Mode::Details;
+            s.rect_window.set([0.0, 0.0, 1000.0, 800.0]);
+            clear_selection(s);
+        });
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        let row = rect_of(&rt, "row-1");
+        let (x, y) = (row[0] + 40.0, row[1] + row[3] * 0.5);
+        rt.pointer_down(x, y);
+        rt.pointer_move(x + 30.0, y + 10.0);
+        rt.pointer_move(x + 60.0, y + 40.0);
+        rt.frame(1.0 / 60.0);
+        let dragging = rt.state.drag.is_some();
+        rt.pointer_up(x + 60.0, y + 40.0);
+        assert!(dragging, "a drag from a row at {x},{y} started nothing");
     }
 
     /// A press on a tab still switches to it now that the tab also answers an

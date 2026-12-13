@@ -6,11 +6,24 @@ release notes rather than a second copy of them.
 
 ## [Unreleased]
 
+## [0.4.0]
+
+A release that adds type-to-filter, new files, Set as wallpaper and Lyre as other apps' Open and Save dialog on Windows, and fixes freezes after sleep, slow permanent deletes and several security findings.
+
 ### Added
 
+- **Filter a folder by typing.** Typing in a folder opens a floating bar at the bottom of the list and narrows it to names containing the text, with matches highlighted and the first one selected so Enter opens it. Ctrl+A selects the bar's text, Backspace edits it without running on into going up a level, and Escape closes it and keeps the found item selected.
 - **New file.** The New menu and the folder background menu can make an empty file as well as a folder. The name is preselected up to the extension, a taken name is numbered, and undo removes the file only while it is still empty.
 - **Set as wallpaper.** Right-clicking a PNG, JPEG, BMP, GIF or WebP picture offers `Set as wallpaper`, on Windows, macOS, and the KDE, GNOME, Cinnamon, MATE and XFCE desktops on Linux.
 - **Lyre as other apps' Open and Save dialog (Windows).** While Lyre is the default file manager, "Browse", "Open" and "Save as" windows from other programs open in Lyre, with a file name box, the program's file types, a replace prompt and an option to use Windows' dialog instead. Programs that add their own controls to the dialog keep Windows' dialog. The DLL behind it is adapted from rustyfiles (MIT).
+
+### Fixed
+
+- **Freezes and crashes after sleep.** Lyre now recovers when Windows resets or removes the graphics device during sleep, instead of freezing on stale pixels or crashing. Drive labels and free space are read off the window thread, so a network drive that dropped during sleep no longer freezes the window. Update checks and downloads time out instead of hanging, idle search workers no longer spin, and a drag-and-drop overflow that could abort the process is gone.
+- **Permanent delete and Empty Recycle Bin.** Both run in the background with progress and can be cancelled, instead of freezing the window. Folders holding read-only files are deleted fully, and an entry whose content is already gone can be removed.
+- **Security.** Copying a junction, running registry verbs, previewing special files, staging AppImage updates and staging drag-and-drop files no longer run commands from file names, block the window or write through planted links (#24).
+- **Dragging files on Windows.** File rows start internal drags and drags to other apps again.
+- **Title bar on Windows.** The native title bar no longer appears above the tab strip.
 
 ## [0.3.8]
 

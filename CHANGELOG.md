@@ -9,6 +9,7 @@ release notes rather than a second copy of them.
 ### Fixed
 
 - **Large drops from archivers.** Dragging an archive's contents out of 7-Zip or Explorer's zip view into Lyre lost whole folders once the drop held more than 4096 items. Every item is now taken.
+- **Copy and paste into other apps.** Files copied or cut in Lyre are also put on the system clipboard, so Ctrl+V in Explorer, a chat or a mail pastes the files. A cut pasted in another app copies the files there, as Lyre cannot mark it as a move for other apps.
 
 ## [0.4.0]
 

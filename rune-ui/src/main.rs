@@ -1026,6 +1026,9 @@ struct App {
     thumb_cache: RefCell<HashMap<String, Image>>,
     /// Cut/copy clipboard, the running transfer, its worker channel and cancel.
     clipboard: Option<(Vec<PathBuf>, fileops::Mode)>,
+    /// Files a copy or cut put on the clipboard, waiting for the next frame to
+    /// reach the system clipboard, where `poll` has the `Tx` that writes it.
+    os_clipboard: Option<Vec<PathBuf>>,
     transfer: Option<Transfer>,
     op_rx: Option<std::sync::mpsc::Receiver<OpMsg>>,
     op_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
@@ -2286,6 +2289,11 @@ fn is_headless() -> bool {
 /// Rune calls this before each frame. Search edits land in `TextEdit` through
 /// `on_edit`, which only binds the field, so the row order is recomputed here.
 fn poll(s: &mut App, _t: f64, tx: &mut Tx) -> bool {
+    // Copied or cut files go on the system clipboard as well, so a paste in
+    // another app (Explorer, a chat, a mail) takes the files themselves.
+    if let Some(files) = s.os_clipboard.take() {
+        tx.copy_rich(rune::ClipboardContent::default().with_files(files));
+    }
     // The gesture left the window last frame, which drew no ghost; now carry it
     // into an OS drag. The handoff is posted to the window's message pump, not
     // run here: inside this callback winit buffers every redraw, and OLE's
@@ -3380,6 +3388,7 @@ fn init() -> App {
         trace_tick: 0,
         thumb_cache: RefCell::new(HashMap::new()),
         clipboard: None,
+        os_clipboard: None,
         transfer: None,
         op_rx: None,
         op_cancel: None,
@@ -10041,6 +10050,7 @@ fn copy_selection(s: &mut App) {
     }
     let paths = selected_paths(s);
     if !paths.is_empty() {
+        s.os_clipboard = Some(paths.clone());
         s.clipboard = Some((paths, fileops::Mode::Copy));
         s.notice = "Copied to clipboard".into();
     }
@@ -10052,6 +10062,7 @@ fn cut_selection(s: &mut App) {
     }
     let paths = selected_paths(s);
     if !paths.is_empty() {
+        s.os_clipboard = Some(paths.clone());
         s.clipboard = Some((paths, fileops::Mode::Cut));
         s.notice = "Cut to clipboard".into();
     }
@@ -14782,6 +14793,41 @@ mod click_tests {
         let dragging = rt.state.drag.is_some();
         rt.pointer_up(x + 60.0, y + 40.0);
         assert!(dragging, "a drag from a row at {x},{y} started nothing");
+    }
+
+    /// The reported bug: Ctrl+C on a file and Ctrl+V in another app (Discord)
+    /// pasted nothing, because the copy only ever reached Lyre's own paste.
+    #[test]
+    fn copy_and_cut_put_the_files_on_the_system_clipboard() {
+        let board = rune::clipboard::memory();
+        let mut rt = runtime();
+        rt.use_clipboard(&board);
+        rt.update(|s, _tx| {
+            load(s, Fixture::Downloads);
+            select_entry(s, 1);
+            copy_selection(s);
+        });
+        // The window runs poll before every frame; the test runtime does not.
+        rt.update(|s, tx| {
+            poll(s, 0.0, tx);
+        });
+        rt.frame(1.0 / 60.0);
+        let copied = selected_paths(&rt.state);
+        assert!(!copied.is_empty());
+        let files = board.content().map(|c| c.files().to_vec()).unwrap_or_default();
+        assert_eq!(files, copied, "a copy puts the files on the system clipboard");
+
+        rt.update(|s, _tx| {
+            select_entry(s, 2);
+            cut_selection(s);
+        });
+        rt.update(|s, tx| {
+            poll(s, 0.0, tx);
+        });
+        rt.frame(2.0 / 60.0);
+        let cut = selected_paths(&rt.state);
+        let files = board.content().map(|c| c.files().to_vec()).unwrap_or_default();
+        assert_eq!(files, cut, "and so does a cut");
     }
 
     /// A press on a tab still switches to it now that the tab also answers an

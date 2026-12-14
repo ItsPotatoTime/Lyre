@@ -60,7 +60,6 @@ pub fn sender() -> Option<std::sync::mpsc::Sender<OsDragMsg>> {
 
 static NEXT_ROOT: AtomicU64 = AtomicU64::new(0);
 const PREFIX: &str = "lyre-drop-";
-const MAX_STAGED_ITEMS: usize = 4096;
 /// The most a virtual-file drop may write in total. A drag source decides how
 /// long its streams run, and one that never ends would fill the temp volume.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
@@ -87,7 +86,6 @@ pub fn stage(paths: &[PathBuf]) -> Vec<PathBuf> {
 pub fn stage_with_skipped(paths: &[PathBuf]) -> (Vec<PathBuf>, usize) {
     let mut out = Vec::new();
     let mut root: Option<PathBuf> = None;
-    let mut budget = MAX_STAGED_ITEMS;
     let mut staged = 0usize;
     let mut skipped = 0usize;
     for path in paths {
@@ -113,7 +111,7 @@ pub fn stage_with_skipped(paths: &[PathBuf]) -> (Vec<PathBuf>, usize) {
         // bytes.
         let dst = root.join(staged.to_string()).join(name);
         staged += 1;
-        if snapshot(path, &dst, &mut budget, 0) {
+        if snapshot(path, &dst, 0) {
             out.push(dst);
         } else {
             skipped += 1;
@@ -207,15 +205,16 @@ fn is_virtual_root(path: &Path) -> bool {
     digits(parts.next()) && digits(parts.next()) && parts.next().is_none()
 }
 
-fn snapshot(src: &Path, dst: &Path, budget: &mut usize, depth: usize) -> bool {
-    if *budget == 0 || depth > MAX_SNAPSHOT_DEPTH {
+/// Every item of the tree is staged, however many there are: a drop is only as
+/// complete as its snapshot, and an archive of a few thousand files is common.
+fn snapshot(src: &Path, dst: &Path, depth: usize) -> bool {
+    if depth > MAX_SNAPSHOT_DEPTH {
         return false;
     }
-    *budget -= 1;
     // symlink_metadata, not metadata: a link is staged as the file it points
     // at and never walked through. Following one with metadata would recurse
     // into a junction that points back up the tree until the stack or the
-    // budget gave out; fileops guards its copy against exactly this.
+    // depth guard gave out; fileops guards its copy against exactly this.
     let meta = match std::fs::symlink_metadata(src) {
         Ok(m) => m,
         Err(_) => return false,
@@ -235,14 +234,14 @@ fn snapshot(src: &Path, dst: &Path, budget: &mut usize, depth: usize) -> bool {
             return false;
         }
         let Ok(reader) = std::fs::read_dir(src) else { return false };
-        // A folder is only staged whole. A child that cannot be read, or
-        // the item budget running out part way, used to be reported as a
-        // complete snapshot with some of the folder silently missing.
+        // A folder is only staged whole. A child that cannot be read used to
+        // be reported as a complete snapshot with some of the folder silently
+        // missing.
         let mut complete = true;
         for item in reader {
             match item {
                 Ok(item) => {
-                    if !snapshot(&item.path(), &dst.join(item.file_name()), budget, depth + 1) {
+                    if !snapshot(&item.path(), &dst.join(item.file_name()), depth + 1) {
                         complete = false;
                     }
                 }
@@ -733,7 +732,8 @@ pub mod win {
         let count = u32::from_ne_bytes(bytes[0..4].try_into().unwrap()) as usize;
         let mut out = Vec::new();
         let stride = std::mem::size_of::<FileDescriptor>();
-        for i in 0..count.min(super::MAX_STAGED_ITEMS) {
+        // The group's own size bounds the count: the loop stops at its end.
+        for i in 0..count {
             let at = 8 + i * stride;
             if at + stride > bytes.len() {
                 break;
@@ -1953,18 +1953,38 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    fn count_files(dir: &Path) -> usize {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|item| {
+                let item = item.unwrap();
+                if item.file_type().unwrap().is_dir() { count_files(&item.path()) } else { 1 }
+            })
+            .sum()
+    }
+
+    /// The reported bug: an archive dragged out of 7-Zip arrived with whole
+    /// folders missing. Staging stopped after 4096 items, and every folder
+    /// past that point was left out of the drop.
     #[test]
-    fn a_folder_past_the_item_budget_is_not_staged_at_all() {
-        let base = std::env::temp_dir().join(format!("lyre-stage-budget-{}", std::process::id()));
-        let folder = base.join("wide");
-        std::fs::create_dir_all(&folder).unwrap();
-        for n in 0..(MAX_STAGED_ITEMS + 4) {
-            std::fs::write(folder.join(format!("f{n}")), "").unwrap();
+    fn a_drop_of_more_than_4096_items_is_staged_whole() {
+        let base = std::env::temp_dir().join(format!("lyre-stage-wide-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let mut sources = Vec::new();
+        for folder in 0..6 {
+            let folder = base.join(format!("folder{folder}"));
+            std::fs::create_dir_all(folder.join("inner")).unwrap();
+            for n in 0..1000 {
+                std::fs::write(folder.join("inner").join(format!("f{n}")), "x").unwrap();
+            }
+            sources.push(folder);
         }
-        let out = stage(std::slice::from_ref(&folder));
-        assert!(out.is_empty(), "a folder that cannot be staged whole is left out, not staged in part");
+        let (out, skipped) = stage_with_skipped(&sources);
+        let staged: usize = out.iter().map(|p| count_files(p)).sum();
         release(&out);
         let _ = std::fs::remove_dir_all(&base);
+        assert_eq!((out.len(), skipped), (6, 0), "every dropped folder is staged");
+        assert_eq!(staged, 6000, "and every file inside them");
     }
 
     /// A real user folder whose name starts with the staging prefix is passed
@@ -2032,6 +2052,27 @@ mod tests {
             bytes[name_at + i * 2..name_at + i * 2 + 2].copy_from_slice(&u.to_ne_bytes());
         }
         assert_eq!(win::descriptor_names(&bytes), vec!["sub\\deep.txt".to_string()]);
+    }
+
+    /// Virtual-file drops (an archive opened in Explorer, mail attachments)
+    /// list every member in one descriptor group; members past 4096 used to
+    /// be dropped.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn every_member_of_a_large_virtual_group_is_read() {
+        let stride = std::mem::size_of::<win::FileDescriptor>();
+        let count = 5000usize;
+        let mut bytes = vec![0u8; 8 + count * stride];
+        bytes[0..4].copy_from_slice(&(count as u32).to_ne_bytes());
+        for i in 0..count {
+            let name_at = 8 + i * stride + 72;
+            for (j, u) in format!("m{i}").encode_utf16().enumerate() {
+                bytes[name_at + j * 2..name_at + j * 2 + 2].copy_from_slice(&u.to_ne_bytes());
+            }
+        }
+        let members = win::parse_descriptors(&bytes);
+        assert_eq!(members.len(), count);
+        assert_eq!(members.last().map(|m| m.name.as_str()), Some("m4999"));
     }
 
     #[cfg(target_os = "windows")]

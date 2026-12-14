@@ -6,6 +6,10 @@ release notes rather than a second copy of them.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Large drops from archivers.** Dragging an archive's contents out of 7-Zip or Explorer's zip view into Lyre lost whole folders once the drop held more than 4096 items. Every item is now taken.
+
 ## [0.4.0]
 
 A release that adds type-to-filter, new files, Set as wallpaper and Lyre as other apps' Open and Save dialog on Windows, and fixes freezes after sleep, slow permanent deletes and several security findings.

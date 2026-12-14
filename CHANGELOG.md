@@ -6,6 +6,10 @@ release notes rather than a second copy of them.
 
 ## [Unreleased]
 
+## [0.4.1]
+
+An incremental release: files copied in Lyre now paste into other apps, and large drops from archivers arrive whole.
+
 ### Fixed
 
 - **Large drops from archivers.** Dragging an archive's contents out of 7-Zip or Explorer's zip view into Lyre lost whole folders once the drop held more than 4096 items. Every item is now taken.

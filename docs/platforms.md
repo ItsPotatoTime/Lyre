@@ -209,76 +209,68 @@ opens the file once, in that application, without touching the association.
 
 ## Context menu items from other programs
 
-The "Other programs" section of a right-click menu is a platform feature, not a
-portable one. Each desktop keeps its own registry for these items, and Lyre can
-only read the Windows one today.
+The items other programs add to a right-click menu are a platform feature, not a
+portable one. Each desktop keeps its own registry for them, and Lyre can only
+read the Windows one today.
 
-**Windows** reads three kinds of registration.
+**Windows.** Programs reach Explorer's menu three ways: command verbs under
+`HKCR\<class>\shell`, in-process `IContextMenu` handlers under
+`HKCR\<class>\shellex\ContextMenuHandlers` (7-Zip, FineReader), and on Windows
+11 the `IExplorerCommand` classes a packaged app declares in its manifest.
+Bitdefender's "Scan with Bitdefender" is the last kind: `BDContextualPack.msix`
+declares CLSID `325C7BE3-E00C-4943-ADC1-2387FD06E08E` for `*`, `Directory` and
+`Drive`.
 
-A *verb* is a key under `HKCR\<class>\shell` holding a command to run. A verb
-that declares `SubCommands`, or an `ExtendedSubCommandsKey`, opens a submenu;
-those children are enumerated too, and they run through their own command line,
-because the shell resolves a nested name while drawing a menu rather than by
-name. A verb marked `Extended` is listed rather than dropped: it is real, and
-Explorer only shows it with Shift held. `LegacyDisable` still retires one.
+Lyre does not rebuild the classic part from the registry. It asks Windows for the
+menu Explorer would show (`IShellFolder::GetUIObjectOf`, or the folder's
+`CreateViewObject` for its empty area), lets the menu and every submenu fill
+itself (`WM_INITMENUPOPUP`), and reads it back item by item. That is how
+rustyfiles does it, and it is the only way every handler gets the data object,
+folder and file-type classes it expects. The packaged commands never reach the
+classic menu, so they are read separately: the newest version of every package
+under `HKCR\Local Settings\...\AppModel\Repository\Packages`, its
+`AppxManifest.xml`, its `windows.fileExplorerContextMenus` verbs for the
+selection's item types, then each command's title, state and subcommands through
+`IExplorerCommand`. A packaged command whose classic twin is already in the menu
+is left out.
 
-A *handler* is a COM object under `HKCR\<class>\shellex\ContextMenuHandlers`.
-Its items exist nowhere in the registry: 7-Zip's "Add to archive" and
-FineReader's commands are built by their DLL when asked, through
-`IContextMenu::QueryContextMenu`, which is what Explorer does. Reading them means
-loading that DLL into this process, where a broken extension can take the window
-down, so it never happens on its own. The customize list shows every handler by
-name with the server it comes from, and loads one only when its switch is turned
-on; its items then appear individually, and can be switched and run like any
-other item. An item is remembered by what it says rather than by the ordinal it
-was given, because a handler numbers its items per file.
+Reading the menu loads every installed extension into Lyre's process, which is
+third-party code. So:
 
-A *sparse-package* command is a Windows 11 `IExplorerCommand` handler. Those are
-not read at all: they are activated through COM and their menu is drawn by the
-package, so neither their items nor their wording is reachable from the registry.
+- Nothing is read until "Show items from Windows and other apps" is ticked in
+  "Customize context menu". A right-click asks Windows only once at least one of
+  its items is turned on.
+- All of it runs on a shell thread of its own, a single-threaded apartment with a
+  message pump, never on the UI thread. A job running longer than three seconds
+  is taken as stuck, and later jobs get a fresh thread.
+- Every module loaded is pinned until Lyre exits, as Explorer keeps them, because
+  a handler unloaded while the shell holds one of its objects ends the process.
 
-None of these items are shown on first install. Every one starts off and is
-switched on individually in "Customize this menu", which groups them by the
-program that provides them and opens a group on hover, because installing a
-program should not change what a right-click does. Lyre's own items are the ones
-that start on. Rows that repeat something Lyre already offers under the same name —
-Windows' "Add to Favorites" against Lyre's "Add to favorites", for example — are
-left out of the list rather than shown twice.
+Every item from Windows starts off and is turned on individually, because
+installing a program should not change what a right-click does. The customize
+dialog has a tab for files and folders and one for a folder's empty area. Each
+lists Lyre's own items, then the switch, then Windows' items grouped by owner:
+a submenu (7-Zip) under its own name, other programs' top-level items under
+"Other programs", Windows 11 app commands under "App commands", and Windows' own
+commands last. A group opens and closes on a click. An item is remembered by its
+canonical verb when it has one, otherwise by its submenu path and label, with any
+quoted file name taken out, so 7-Zip's `Add to "photo.7z"` stays on for the next
+file too.
 
-A handler is told what is selected through one of `IShellExtInit`,
-`IInitializeWithItem` or `IInitializeWithFile`, and Lyre tries all three. Every
-registration that exists but could not be read is listed under "Customize this
-menu" as a warning naming the program, the class id and the reason. That list is
-where to look when an expected item is missing.
-`cargo test print_what_the_installed_handlers_offer -- --ignored --nocapture`
-prints the same information for the whole machine.
+Items turned on appear in Lyre's menu below its own, a submenu as a heading over
+its items. Running one goes back through the same live menu on the shell thread;
+if that menu is gone, it is read again and the item found by its identity.
 
-**Windows 11's modern menu is a third kind, and is not supported yet.** An app
-can declare `windows.fileExplorerContextMenus` in a sparse MSIX package and
-implement `IExplorerCommand`. Bitdefender's "Scan with Bitdefender" is exactly
-this: `BDContextualPack.msix` registers CLSID
-`325C7BE3-E00C-4943-ADC1-2387FD06E08E` for `*`, `Directory` and `Drive`. It
-creates no verb key and no `ContextMenuHandlers` key, so the classic walk sees
-nothing. Packaged COM classes are indexed under `HKCR\PackagedCom\ClassIndex`,
-but the index does not say which are menu commands or which item types they apply
-to — that lives in the package manifest. The shell's own `IContextMenu` does not
-expose `IExplorerCommandProvider` either, so there is no generic enumeration a
-separate application can borrow. Lyre can create such a command and read its
-title, but discovering them all needs package-manifest reading and a full
-`IExplorerCommand`/`IShellItemArray` implementation. The customise list states
-this gap rather than leaving someone hunting for an item that cannot appear.
-Cascading `SubCommands` verbs are also named as unsupported rather than dropped.
+Choices from the older per-registry list carry over where Windows names the same
+verb. Items an extension drew under the older per-extension switch cannot be
+matched and are turned on again from the new list; allowing an extension there
+turns the new switch on.
 
-`cargo test print_shell_verb_registrations -- --ignored --nocapture` prints the
-classic verb keys and the installed packaged-COM packages side by side.
-
-**Linux** and **macOS** report that the section is unsupported, give the reason
-in that platform's own terms, and show only Lyre's own items. On Linux the
-equivalent registrations are `[Desktop Action ...]` blocks in `.desktop` files;
-reading them is a separate feature, not a fallback that can be improvised. On
-macOS, Finder keeps its menu extensions to itself and does not let another
-application enumerate them. Neither platform calls a Windows API, shows a
-Windows-shaped message, or offers an item that cannot run.
+**Linux** and **macOS** show only Lyre's own items. On Linux the equivalent
+registrations are `[Desktop Action ...]` blocks in `.desktop` files; reading
+them is a separate feature, not a fallback that can be improvised. On macOS,
+Finder keeps its menu extensions to itself and does not let another application
+enumerate them.
 
 ## Hidden and protected items
 

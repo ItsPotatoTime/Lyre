@@ -1119,12 +1119,6 @@ pub mod win {
         }
     }
 
-    /// The same data object for a set of paths, for code that hands files to a
-    /// shell extension rather than to a drag session.
-    pub(crate) fn data_object_for(paths: &[std::path::PathBuf]) -> Option<IDataObject> {
-        unsafe { file_data_object(paths) }
-    }
-
     /// A 32-bit top-down DIB of the preview, with premultiplied alpha: the
     /// shell's drag image is drawn with `AlphaBlend`, which expects it.
     unsafe fn hbitmap(preview: &DragPreview) -> Option<HBITMAP> {

@@ -915,9 +915,6 @@ mod other {
 
 /// Which applications can open this file, and which one does today. This touches
 /// the filesystem and, on Linux, runs `xdg-mime`, so call it off the UI thread.
-#[cfg(target_os = "windows")]
-pub(crate) use win::description as executable_description;
-
 #[cfg(all(unix, not(target_os = "macos")))]
 pub fn open_with(path: &str) -> OpenWith {
     freedesktop::open_with(path)

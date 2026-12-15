@@ -35,7 +35,6 @@ use rune::{
 mod defaultmanager;
 mod fileops;
 mod frame;
-mod handlers;
 mod imagery;
 mod known;
 mod legacy;
@@ -45,6 +44,7 @@ mod osdrag;
 mod picker;
 mod search;
 mod shell;
+mod shellmenu;
 mod shortcut;
 mod theme;
 mod updates;
@@ -85,25 +85,39 @@ const MENU_W: f32 = 248.0;
 const MENU_W_WIDE: f32 = 288.0;
 const MENU_ROW_H: f32 = 30.0;
 
-/// Every context-menu item the customize dialog can turn off, by stable id.
-const CUSTOM_ITEMS: &[(&str, &str)] = &[
-    ("open", "Open"),
-    ("open-tab", "Open in new tab"),
-    ("open-with", "Open with…"),
-    ("favorite", "Add to favorites"),
-    ("pin", "Pin to sidebar"),
-    ("copy-path", "Copy path"),
-    ("wallpaper", "Set as wallpaper"),
-    ("rename", "Rename"),
-    ("cut", "Cut"),
-    ("copy", "Copy"),
-    ("delete", "Delete"),
-    ("properties", "Properties"),
-    ("new-folder", "New folder"),
-    ("new-file", "New file"),
-    ("paste", "Paste"),
-    ("refresh", "Refresh"),
-    ("select-all", "Select all"),
+/// Which right-click menu an item belongs to: the customize dialog has a tab
+/// for each.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MenuScope {
+    /// A file or folder.
+    Items,
+    /// The empty area of a folder.
+    Background,
+}
+
+/// Every context-menu item of Lyre's own that the customize dialog can turn off,
+/// by stable id, in the order the menu shows them.
+const CUSTOM_ITEMS: &[(&str, &str, MenuScope)] = &[
+    ("open", "Open", MenuScope::Items),
+    ("open-tab", "Open in new tab", MenuScope::Items),
+    ("open-with", "Open with…", MenuScope::Items),
+    ("open-location", "Open file location", MenuScope::Items),
+    ("favorite", "Add to favorites", MenuScope::Items),
+    ("pin", "Pin to sidebar", MenuScope::Items),
+    ("copy-path", "Copy path", MenuScope::Items),
+    ("wallpaper", "Set as wallpaper", MenuScope::Items),
+    ("rename", "Rename", MenuScope::Items),
+    ("cut", "Cut", MenuScope::Items),
+    ("copy", "Copy", MenuScope::Items),
+    ("delete", "Delete", MenuScope::Items),
+    ("properties", "Properties", MenuScope::Items),
+    ("new-folder", "New folder", MenuScope::Background),
+    ("new-file", "New file", MenuScope::Background),
+    ("paste", "Paste", MenuScope::Background),
+    ("sort", "Sort by", MenuScope::Background),
+    ("view", "View", MenuScope::Background),
+    ("refresh", "Refresh", MenuScope::Background),
+    ("select-all", "Select all", MenuScope::Background),
 ];
 
 // Explorer sets its body and chrome text in 14px Segoe UI; only the quiet
@@ -537,6 +551,14 @@ impl Transfer {
     }
 }
 
+/// What the shell-menu thread reports back.
+enum ShellMsg {
+    /// Windows' menu for a target, or why it could not be read.
+    Built(shellmenu::Target, Result<shellmenu::Built, String>),
+    /// An item of it ran, or why it did not.
+    Ran(Result<(), String>),
+}
+
 /// What a folder scan reports back from its worker thread.
 enum ScanMsg {
     /// How many entries have been read so far.
@@ -943,19 +965,32 @@ struct App {
     recent: Vec<String>,
     /// Context-menu item ids the person turned off in the customize dialog.
     menu_hidden: Vec<String>,
-    /// Default-off shell verbs the person turned on in the customize dialog.
+    /// Default-off items from Windows' menu the person turned on in the
+    /// customize dialog.
     menu_shown: Vec<String>,
     /// Built-in rail places (3..=8) the person unpinned from the sidebar.
     hidden_places: Vec<usize>,
     customize_open: bool,
-    /// Owner groups the person has opened in the customize list.
+    /// Groups the person has opened in the customize list. A group opens and
+    /// closes on a click, never on hover: hover made the list grow and shrink
+    /// under the pointer, so it could not be scrolled.
     customize_expanded: Vec<String>,
-    /// Third-party extensions the person allowed Lyre to load, by CLSID.
-    handler_loaded: Vec<String>,
-    /// The target the customize dialog lists shell verbs for.
-    customize_path: Option<String>,
-    customize_is_dir: bool,
-    customize_background: bool,
+    /// The file or folder the customize dialog was opened on, if any.
+    customize_item: Option<String>,
+    /// Which menu the customize dialog is showing.
+    customize_tab: MenuScope,
+    /// Whether Lyre may ask Windows for its own right-click menu, which is how
+    /// other programs' items (Bitdefender, 7-Zip) are read. Off until the person
+    /// turns it on: asking loads every installed shell extension into Lyre.
+    shell_menu: bool,
+    /// The last Windows menu read, for the open menu or the customize dialog.
+    shell_built: Option<shellmenu::Built>,
+    /// The target a read is under way for.
+    shell_pending: Option<shellmenu::Target>,
+    /// Why the last read failed, shown in the customize dialog.
+    shell_error: Option<String>,
+    shell_tx: std::sync::mpsc::Sender<ShellMsg>,
+    shell_rx: std::sync::mpsc::Receiver<ShellMsg>,
     /// Signature of the persisted state; poll writes to disk when it changes.
     prefs_sig: String,
     /// Real shell icons keyed by type/path, and decoded image previews by path.
@@ -1036,10 +1071,6 @@ struct App {
     /// The cut sources the in-flight paste consumed, so a different cut made
     /// while it runs is not accidentally cleared from the clipboard.
     op_cut_paths: Option<Vec<PathBuf>>,
-    /// Handler items for the open menu, memoised by the selection they were read
-    /// for: building them instantiates a third-party DLL, which is far too much
-    /// to repeat on every frame the menu is drawn.
-    menu_handler_rows: RefCell<Option<(String, Vec<shell::Verb>)>>,
     /// Per-type facts for the previewed item, memoised by path: reading a file
     /// for its metadata must not happen on every frame the pane is drawn.
     preview_facts: RefCell<Option<(String, Vec<metadata::Fact>)>>,
@@ -1831,12 +1862,18 @@ fn load_prefs_from(s: &mut App, id: &str) {
         s.menu_hidden = m;
     }
     if let Some(m) = prefs.get::<Vec<String>>("menu_shown") {
-        s.menu_shown = m;
+        s.menu_shown = migrate_menu_shown(m);
     }
-    // Extensions the person allowed Lyre to load stay allowed: re-asking on every
-    // launch would make the switch meaningless.
-    if let Some(h) = prefs.get::<Vec<String>>("handler_loaded") {
-        s.handler_loaded = h;
+    // Reading Windows' menu stays allowed once allowed: re-asking on every
+    // launch would make the switch meaningless. Someone who had allowed a
+    // single extension under the old per-extension switch had said yes to it.
+    if let Some(on) = prefs.get::<bool>("shell_menu") {
+        s.shell_menu = on;
+    } else if prefs
+        .get::<Vec<String>>("handler_loaded")
+        .is_some_and(|allowed| !allowed.is_empty())
+    {
+        s.shell_menu = true;
     }
     if let Some(h) = prefs.get::<Vec<usize>>("hidden_places") {
         s.hidden_places = h;
@@ -1908,7 +1945,7 @@ fn persist_to(s: &App, id: &str) {
     let _ = prefs.set("pinned", &s.pinned);
     let _ = prefs.set("menu_hidden", &s.menu_hidden);
     let _ = prefs.set("menu_shown", &s.menu_shown);
-    let _ = prefs.set("handler_loaded", &s.handler_loaded);
+    let _ = prefs.set("shell_menu", &s.shell_menu);
     let _ = prefs.set("hidden_places", &s.hidden_places);
     let _ = prefs.set("update_check_startup", &s.update_check_startup);
     let _ = prefs.set("prompt_default_manager", &s.prompt_default_manager);
@@ -1939,7 +1976,7 @@ fn prefs_signature(s: &App) -> String {
         s.pinned,
         s.menu_hidden,
         s.menu_shown,
-        s.handler_loaded,
+        s.shell_menu,
         s.hidden_places,
         s.update_check_startup,
         s.prompt_default_manager,
@@ -2067,9 +2104,6 @@ fn unique_paths(paths: Vec<String>) -> Vec<String> {
     kept
 }
 
-/// Whether a context-menu item survives the person's customize choices. Lyre's
-/// own items start on; another program's verbs start off and are turned on one
-/// at a time, so installing software never silently changes a right-click.
 /// The OS backdrop material active for the current theme and effects flags.
 fn active_backdrop(s: &App) -> theme::BackdropStyle {
     if s.theme == theme::Theme::Custom && s.custom.fx_enabled {
@@ -2142,6 +2176,9 @@ fn set_theme(s: &mut App, theme: theme::Theme) {
     sync_backdrop(s);
 }
 
+/// Whether a context-menu item survives the person's customize choices. Lyre's
+/// own items start on; Windows' and other programs' items start off and are turned on one
+/// at a time, so installing software never silently changes a right-click.
 fn item_shown(s: &App, id: &str, default_on: bool) -> bool {
     if s.menu_hidden.iter().any(|x| x == id) {
         false
@@ -2523,6 +2560,8 @@ fn poll(s: &mut App, _t: f64, tx: &mut Tx) -> bool {
         refresh_volumes(s);
     }
     changed |= drain_volumes(s);
+    changed |= drain_shell_menu(s);
+    sync_shell_menu(s);
     if s.search_edit.text != s.search_query {
         let q = s.search_edit.text.clone();
         if q.trim().is_empty() {
@@ -3281,6 +3320,7 @@ fn init() -> App {
     let (icon_done, icon_rx) = std::sync::mpsc::channel::<IconDone>();
     let (rescan_tx, rescan_rx) = std::sync::mpsc::channel::<watch::Refreshed>();
     let (osdrop_tx, osdrop_rx) = std::sync::mpsc::channel::<osdrag::OsDragMsg>();
+    let (shell_tx, shell_rx) = std::sync::mpsc::channel::<ShellMsg>();
     osdrag::set_sender(osdrop_tx);
     osdrag::sweep_stale();
     fileops::sweep_stale_backups();
@@ -3350,10 +3390,14 @@ fn init() -> App {
         hidden_places: Vec::new(),
         customize_open: false,
         customize_expanded: Vec::new(),
-        handler_loaded: Vec::new(),
-        customize_path: None,
-        customize_is_dir: false,
-        customize_background: false,
+        customize_item: None,
+        customize_tab: MenuScope::Items,
+        shell_menu: false,
+        shell_built: None,
+        shell_pending: None,
+        shell_error: None,
+        shell_tx,
+        shell_rx,
         prefs_sig: String::new(),
         icon_cache: RefCell::new(HashMap::new()),
         icon_tx,
@@ -3394,7 +3438,6 @@ fn init() -> App {
         op_rx: None,
         op_cancel: None,
         op_cut_paths: None,
-        menu_handler_rows: RefCell::new(None),
         preview_facts: RefCell::new(None),
         rail_open: Vec::new(),
         scan_rx: None,
@@ -5395,20 +5438,168 @@ fn menu_heading(p: Paint, label: &str) -> El {
         .child(text(label).font(CAPTION).color(p.tertiary))
 }
 
-/// The other-program verbs the person has turned on, as menu rows credited to
-/// their source. Empty (and no separator) when none are enabled.
-fn shell_verb_rows(
-    s: &App,
-    p: Paint,
-    paths: &[String],
-    is_dir: bool,
-    background: bool,
-) -> (Vec<El>, f32) {
+/// Old customize choices in today's terms. Registry verbs were remembered as
+/// `verb|<origin>|<name>`, and `<name>` is the canonical verb Windows' menu
+/// reports for the same item. Items an extension drew had ids no menu read
+/// can match, so those are dropped and turned on again from the new list.
+fn migrate_menu_shown(ids: Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for id in ids {
+        let id = if let Some(rest) = id.strip_prefix("verb|") {
+            match rest.split_once('|') {
+                Some((_, name)) if !name.contains('/') => format!("shell|v:{}", name.to_lowercase()),
+                _ => continue,
+            }
+        } else if id.starts_with("handler|") {
+            continue;
+        } else {
+            id
+        };
+        if !out.contains(&id) {
+            out.push(id);
+        }
+    }
+    out
+}
+
+/// Whether the person turned on any item from Windows' menu. Until they do, a
+/// right-click never asks Windows for it.
+fn any_shell_item_on(s: &App) -> bool {
+    s.menu_shown.iter().any(|id| id.starts_with("shell|"))
+}
+
+/// What the customize dialog lists Windows' items for: the item it was opened
+/// on, else the current folder as an item, or that folder's empty area.
+fn customize_target(s: &App) -> shellmenu::Target {
+    let root = s.root.to_string_lossy().into_owned();
+    match s.customize_tab {
+        MenuScope::Items => shellmenu::Target {
+            paths: vec![s.customize_item.clone().unwrap_or(root)],
+            background: false,
+        },
+        MenuScope::Background => shellmenu::Target {
+            paths: vec![root],
+            background: true,
+        },
+    }
+}
+
+/// The target of the open right-click menu, when it is one Windows has a menu
+/// for and the person wants items from it.
+fn context_shell_target(s: &App) -> Option<shellmenu::Target> {
+    if !any_shell_item_on(s) {
+        return None;
+    }
+    match &s.menu {
+        Some(Menu::Context { scope: CtxScope::Item, target, .. }) => {
+            let paths = context_paths(s, *target);
+            (!paths.is_empty()).then_some(shellmenu::Target {
+                paths,
+                background: false,
+            })
+        }
+        Some(Menu::Context { scope: CtxScope::Background, .. }) if s.view == View::Files => {
+            Some(shellmenu::Target {
+                paths: vec![s.root.to_string_lossy().into_owned()],
+                background: true,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Ask Windows for its menu when the open menu or the customize dialog needs a
+/// different one than the last read. Runs in `poll`; the answer comes back
+/// through `drain_shell_menu`.
+fn sync_shell_menu(s: &mut App) {
+    if !s.shell_menu {
+        return;
+    }
+    let wanted = if s.customize_open {
+        Some(customize_target(s))
+    } else {
+        context_shell_target(s)
+    };
+    let Some(target) = wanted else {
+        // Read again on the next right-click: what is enabled (Paste, Undo)
+        // changes between menus.
+        s.shell_built = None;
+        return;
+    };
+    if s.shell_built.as_ref().is_some_and(|built| built.target == target)
+        || s.shell_pending.as_ref() == Some(&target)
+    {
+        return;
+    }
+    s.shell_pending = Some(target.clone());
+    s.shell_error = None;
+    let tx = s.shell_tx.clone();
+    let waker = s.waker.clone();
+    let asked = target.clone();
+    shellmenu::build(target, move |answer| {
+        if tx.send(ShellMsg::Built(asked, answer)).is_ok()
+            && let Some(wake) = waker
+        {
+            wake();
+        }
+    });
+}
+
+/// Take the shell thread's answers; true to redraw.
+fn drain_shell_menu(s: &mut App) -> bool {
+    let mut changed = false;
+    while let Ok(msg) = s.shell_rx.try_recv() {
+        match msg {
+            ShellMsg::Built(target, answer) => {
+                // An answer for a menu the person has moved on from is dropped.
+                if s.shell_pending.as_ref() != Some(&target) {
+                    continue;
+                }
+                s.shell_pending = None;
+                match answer {
+                    Ok(built) => s.shell_built = Some(built),
+                    Err(err) => {
+                        s.shell_built = None;
+                        s.shell_error = Some(err);
+                    }
+                }
+                changed = true;
+            }
+            ShellMsg::Ran(Err(err)) => {
+                s.notice = err;
+                changed = true;
+            }
+            ShellMsg::Ran(Ok(())) => {}
+        }
+    }
+    changed
+}
+
+/// Run one item of Windows' menu on the shell thread.
+fn run_shell_item(s: &mut App, item: &shellmenu::Item) {
+    let Some(built) = s.shell_built.as_ref() else {
+        return;
+    };
+    let tx = s.shell_tx.clone();
+    let waker = s.waker.clone();
+    shellmenu::invoke(built.target.clone(), built.session, item.clone(), move |answer| {
+        if tx.send(ShellMsg::Ran(answer)).is_ok()
+            && let Some(wake) = waker
+        {
+            wake();
+        }
+    });
+    s.menu = None;
+}
+
+/// The items from Windows' menu the person has turned on, as rows under a
+/// separator. Empty while the menu is still being read, or when none is on.
+fn shell_menu_rows(s: &App, p: Paint, target: &shellmenu::Target) -> (Vec<El>, f32) {
     let mut rows = Vec::new();
     let mut h = 0.0;
-    let mut trees = shell::verbs(paths.first().map(String::as_str), is_dir, background);
-    trees.extend(menu_handlers(s, paths, is_dir, background));
-    push_verb_rows(s, p, &trees, paths, &mut rows, &mut h);
+    if let Some(built) = s.shell_built.as_ref().filter(|built| built.target == *target) {
+        push_shell_rows(s, p, &built.items, &mut rows, &mut h);
+    }
     if rows.is_empty() {
         return (rows, h);
     }
@@ -5416,24 +5607,6 @@ fn shell_verb_rows(
     all.push(menu_sep(p));
     all.extend(rows);
     (all, h + 9.0)
-}
-
-/// Handler items for the open menu, memoised by the selection they were read for.
-/// Building them instantiates a third-party DLL, which is far too much work to
-/// repeat on every frame the menu is drawn.
-fn menu_handlers(s: &App, paths: &[String], is_dir: bool, background: bool) -> Vec<shell::Verb> {
-    if s.handler_loaded.is_empty() {
-        return Vec::new();
-    }
-    let key = format!("{is_dir}|{background}|{}", paths.join("\u{1}"));
-    if let Some((cached, verbs)) = s.menu_handler_rows.borrow().as_ref()
-        && *cached == key
-    {
-        return verbs.clone();
-    }
-    let verbs = shell::handlers(paths, is_dir, background, &s.handler_loaded);
-    *s.menu_handler_rows.borrow_mut() = Some((key, verbs.clone()));
-    verbs
 }
 
 /// The paths a context action applies to: the whole selection when the clicked
@@ -5456,44 +5629,33 @@ fn context_paths(s: &App, target: usize) -> Vec<String> {
     pick(target).into_iter().collect()
 }
 
-/// Append a verb tree to a menu, parents as a heading over the items under them.
-fn push_verb_rows(
-    s: &App,
-    p: Paint,
-    verbs: &[shell::Verb],
-    paths: &[String],
-    rows: &mut Vec<El>,
-    h: &mut f32,
-) {
-    for verb in verbs {
-        if verb.children.is_empty() {
-            if !item_shown(s, &verb.id, false) {
+/// Append Windows' menu items that are on, a submenu as a heading over the
+/// items under it.
+fn push_shell_rows(s: &App, p: Paint, items: &[shellmenu::Item], rows: &mut Vec<El>, h: &mut f32) {
+    for item in items {
+        if item.children.is_empty() {
+            if !item_shown(s, &item.id, false) {
                 continue;
             }
-            let picked = verb.clone();
-            let target = paths.to_vec();
-            let hint = (!verb.source.is_empty()).then_some(verb.source.as_str());
-            rows.push(
-                menu_item(p, &verb.label, None, hint, false).on_press(move |s: &mut App| {
-                    if let Err(e) = shell::run(&picked, &target) {
-                        s.notice = e;
-                    }
-                    s.menu = None;
-                }),
-            );
+            let mut row = menu_item(p, &item.label, None, None, !item.enabled);
+            if item.enabled {
+                let picked = item.clone();
+                row = row.on_press(move |s: &mut App| run_shell_item(s, &picked));
+            }
+            rows.push(row);
             *h += MENU_ROW_H;
         } else {
-            // A parent is only worth drawing when something under it is on.
-            if !verb
-                .children
+            // A submenu is only worth drawing when something under it is on.
+            if !item
+                .flatten()
                 .iter()
-                .any(|child| item_shown(s, &child.id, false))
+                .any(|child| child.children.is_empty() && item_shown(s, &child.id, false))
             {
                 continue;
             }
-            rows.push(menu_heading(p, &verb.label));
+            rows.push(menu_heading(p, &item.label));
             *h += 24.0;
-            push_verb_rows(s, p, &verb.children, paths, rows, h);
+            push_shell_rows(s, p, &item.children, rows, h);
         }
     }
 }
@@ -5961,7 +6123,10 @@ fn menu_overlay(s: &App, p: Paint) -> El {
                         );
                         h += MENU_ROW_H;
                     }
-                    if s.searching && let Some(parent) = Path::new(&path).parent() {
+                    if s.searching
+                        && menu_visible(s, "open-location")
+                        && let Some(parent) = Path::new(&path).parent()
+                    {
                         let folder = parent.to_path_buf();
                         let target_path = path.clone();
                         rows.push(
@@ -6054,7 +6219,11 @@ fn menu_overlay(s: &App, p: Paint) -> El {
                             h += MENU_ROW_H;
                         }
                     }
-                    let (shell_rows, shell_h) = shell_verb_rows(s, p, &context_paths(s, target), is_dir, false);
+                    let shell_target = shellmenu::Target {
+                        paths: context_paths(s, target),
+                        background: false,
+                    };
+                    let (shell_rows, shell_h) = shell_menu_rows(s, p, &shell_target);
                     rows.extend(shell_rows);
                     h += shell_h;
                     rows.push(menu_sep(p));
@@ -6083,11 +6252,7 @@ fn menu_overlay(s: &App, p: Paint) -> El {
                     let ctx_path = path.clone();
                     rows.push(
                         menu_item(p, "Customize context menu…", Some(Ico::More), None, false).on_press(move |s: &mut App| {
-                            s.customize_open = true;
-                            s.customize_path = Some(ctx_path.clone());
-                            s.customize_is_dir = is_dir;
-                            s.customize_background = false;
-                            s.menu = None;
+                            open_customize(s, Some(ctx_path.clone()), MenuScope::Items);
                         }),
                     );
                     h += MENU_ROW_H;
@@ -6124,37 +6289,41 @@ fn menu_overlay(s: &App, p: Paint) -> El {
                         );
                         h += MENU_ROW_H;
                     }
-                    rows.push(menu_sep(p));
-                    h += 9.0;
-                    rows.push(menu_heading(p, "Sort by"));
-                    h += 24.0;
-                    for (k, label) in [(0u8, "Name"), (1, "Date modified"), (2, "Type"), (3, "Size")] {
-                        let leading = (s.sort == k).then_some(Ico::Check);
-                        rows.push(
-                            menu_item(p, label, leading, None, false).on_press(move |s: &mut App| {
-                                s.sort = k;
-                                s.keep_order = false;
-                                s.marquee_rects.borrow_mut().clear();
-                                refresh_visible(s);
-                                s.menu = None;
-                            }),
-                        );
-                        h += MENU_ROW_H;
+                    if menu_visible(s, "sort") {
+                        rows.push(menu_sep(p));
+                        h += 9.0;
+                        rows.push(menu_heading(p, "Sort by"));
+                        h += 24.0;
+                        for (k, label) in [(0u8, "Name"), (1, "Date modified"), (2, "Type"), (3, "Size")] {
+                            let leading = (s.sort == k).then_some(Ico::Check);
+                            rows.push(
+                                menu_item(p, label, leading, None, false).on_press(move |s: &mut App| {
+                                    s.sort = k;
+                                    s.keep_order = false;
+                                    s.marquee_rects.borrow_mut().clear();
+                                    refresh_visible(s);
+                                    s.menu = None;
+                                }),
+                            );
+                            h += MENU_ROW_H;
+                        }
                     }
-                    rows.push(menu_sep(p));
-                    h += 9.0;
-                    rows.push(menu_heading(p, "View"));
-                    h += 24.0;
-                    for (m, label) in [(Mode::Details, "Details"), (Mode::Grid, "Large icons")] {
-                        let leading = (s.mode == m).then_some(Ico::Check);
-                        rows.push(
-                            menu_item(p, label, leading, None, false).on_press(move |s: &mut App| {
-                                s.mode = m;
-                                s.marquee_rects.borrow_mut().clear();
-                                s.menu = None;
-                            }),
-                        );
-                        h += MENU_ROW_H;
+                    if menu_visible(s, "view") {
+                        rows.push(menu_sep(p));
+                        h += 9.0;
+                        rows.push(menu_heading(p, "View"));
+                        h += 24.0;
+                        for (m, label) in [(Mode::Details, "Details"), (Mode::Grid, "Large icons")] {
+                            let leading = (s.mode == m).then_some(Ico::Check);
+                            rows.push(
+                                menu_item(p, label, leading, None, false).on_press(move |s: &mut App| {
+                                    s.mode = m;
+                                    s.marquee_rects.borrow_mut().clear();
+                                    s.menu = None;
+                                }),
+                            );
+                            h += MENU_ROW_H;
+                        }
                     }
                     rows.push(menu_sep(p));
                     h += 9.0;
@@ -6177,17 +6346,16 @@ fn menu_overlay(s: &App, p: Paint) -> El {
                         h += MENU_ROW_H;
                     }
                     let root = s.root.to_string_lossy().into_owned();
-                    let (shell_rows, shell_h) = shell_verb_rows(s, p, std::slice::from_ref(&root), true, true);
+                    let shell_target = shellmenu::Target {
+                        paths: vec![root.clone()],
+                        background: true,
+                    };
+                    let (shell_rows, shell_h) = shell_menu_rows(s, p, &shell_target);
                     rows.extend(shell_rows);
                     h += shell_h;
-                    let ctx_root = root.clone();
                     rows.push(
-                        menu_item(p, "Customize context menu…", Some(Ico::More), None, false).on_press(move |s: &mut App| {
-                            s.customize_open = true;
-                            s.customize_path = Some(ctx_root.clone());
-                            s.customize_is_dir = true;
-                            s.customize_background = true;
-                            s.menu = None;
+                        menu_item(p, "Customize context menu…", Some(Ico::More), None, false).on_press(|s: &mut App| {
+                            open_customize(s, None, MenuScope::Background);
                         }),
                     );
                     h += MENU_ROW_H;
@@ -6367,133 +6535,99 @@ fn menu_overlay(s: &App, p: Paint) -> El {
     panel.on_press(|_s: &mut App| {}).children(rows)
 }
 
+/// Open the customize dialog on a menu. `item` is the file or folder it was
+/// opened from, whose own items Windows lists.
+fn open_customize(s: &mut App, item: Option<String>, tab: MenuScope) {
+    s.customize_open = true;
+    s.customize_item = item;
+    s.customize_tab = tab;
+    s.customize_expanded = vec![LYRE_GROUP.to_string()];
+    s.menu = None;
+}
+
+/// The group of Lyre's own items in the customize list.
+const LYRE_GROUP: &str = "Lyre";
+
 /// One row of the customize list.
+#[derive(Debug)]
 struct CustomLine {
     id: String,
     label: String,
-    caption: String,
     shown: bool,
     /// The state this item has before the person ever touched it.
     default_on: bool,
-    /// When set, the row switches loading this extension instead of showing an
-    /// item, and `id` is the CLSID.
-    load: Option<String>,
 }
 
-/// One owner's items: Lyre itself, a program that registered verbs, or a
-/// third-party extension.
+/// One owner's items: Lyre itself, Windows, or another program.
+#[derive(Debug)]
 struct CustomGroup {
     owner: String,
-    caption: String,
     lines: Vec<CustomLine>,
 }
 
-fn push_custom(group: &mut Vec<CustomGroup>, owner: &str, caption: &str, line: CustomLine) {
-    if let Some(existing) = group.iter_mut().find(|g| g.owner == owner) {
-        existing.lines.push(line);
-        return;
+/// Windows' items under their groups, in menu order, a submenu's items named
+/// with the submenu levels between them and their group.
+fn push_shell_lines(s: &App, groups: &mut Vec<CustomGroup>, items: &[shellmenu::Item], prefix: &str) {
+    for item in items {
+        let label = if prefix.is_empty() {
+            item.label.clone()
+        } else {
+            format!("{prefix} › {}", item.label)
+        };
+        if !item.children.is_empty() {
+            // The group already carries the top submenu's name.
+            let inner = if prefix.is_empty() && item.group == item.label { String::new() } else { label };
+            push_shell_lines(s, groups, &item.children, &inner);
+            continue;
+        }
+        let line = CustomLine {
+            id: item.id.clone(),
+            label,
+            shown: item_shown(s, &item.id, false),
+            default_on: false,
+        };
+        match groups.iter_mut().find(|group| group.owner == item.group) {
+            Some(group) => {
+                if !group.lines.iter().any(|known| known.id == line.id) {
+                    group.lines.push(line);
+                }
+            }
+            None => groups.push(CustomGroup {
+                owner: item.group.clone(),
+                lines: vec![line],
+            }),
+        }
     }
-    group.push(CustomGroup {
-        owner: owner.to_string(),
-        caption: caption.to_string(),
-        lines: vec![line],
-    });
 }
 
-/// Everything that can appear in a right-click menu for the dialog's target,
-/// grouped by who provides it.
+/// Everything the dialog's current tab can turn on or off: Lyre's own items
+/// first, then, once Windows' menu has been read, every item it holds, grouped
+/// by owner with Windows' own last.
 fn customize_groups(s: &App) -> Vec<CustomGroup> {
-    let mut groups: Vec<CustomGroup> = Vec::new();
-
-    // Lyre's own items always come first, in the order they appear in a menu.
     let mine: Vec<CustomLine> = CUSTOM_ITEMS
         .iter()
-        .map(|(id, label)| CustomLine {
+        .filter(|(_, _, scope)| *scope == s.customize_tab)
+        .map(|(id, label, _)| CustomLine {
             id: id.to_string(),
             label: label.to_string(),
-            caption: String::new(),
             shown: item_shown(s, id, true),
             default_on: true,
-            load: None,
         })
         .collect();
-    groups.push(CustomGroup {
-        owner: "Lyre".into(),
-        caption: String::new(),
+    let mut groups = vec![CustomGroup {
+        owner: LYRE_GROUP.into(),
         lines: mine,
-    });
-
-    let path = s.customize_path.as_deref();
-    let is_dir = s.customize_is_dir;
-    let background = s.customize_background;
-
-    // Registry verbs, credited to the program that registered them.
-    for verb in shell::verbs(path, is_dir, background) {
-        for item in verb.flatten() {
-            push_custom(
-                &mut groups,
-                &item.source,
-                "",
-                CustomLine {
-                    id: item.id.clone(),
-                    label: item.label.clone(),
-                    caption: if item.extended { "Shift".into() } else { String::new() },
-                    shown: item_shown(s, &item.id, false),
-                    default_on: false,
-                    load: None,
-                },
-            );
-        }
+    }];
+    if !s.shell_menu {
+        return groups;
     }
-
-    // Third-party extensions. Their items only exist once the person lets Lyre
-    // load the DLL, so the group carries that switch above them.
-    let target: Vec<String> = path.map(|path| vec![path.to_string()]).unwrap_or_default();
-    for handler in shell::handlers(&target, is_dir, background, &s.handler_loaded) {
-        let clsid = handler.verb.clone();
-        let loaded = !clsid.is_empty()
-            && s.handler_loaded
-                .iter()
-                .any(|allowed| allowed.eq_ignore_ascii_case(&clsid));
-        let caption = if loaded {
-            handler.source.clone()
-        } else {
-            format!("{} (not loaded)", handler.source)
-        };
-        push_custom(
-            &mut groups,
-            &handler.label,
-            &caption,
-            CustomLine {
-                id: clsid.clone(),
-                label: if loaded {
-                    "Read by this extension".into()
-                } else {
-                    "Load this extension's items".into()
-                },
-                caption: String::new(),
-                shown: loaded,
-                default_on: false,
-                load: Some(clsid.clone()),
-            },
-        );
-        for item in &handler.children {
-            push_custom(
-                &mut groups,
-                &handler.label,
-                &caption,
-                CustomLine {
-                    id: item.id.clone(),
-                    label: item.label.clone(),
-                    caption: String::new(),
-                    shown: item_shown(s, &item.id, false),
-                    default_on: false,
-                    load: None,
-                },
-            );
-        }
+    let target = customize_target(s);
+    if let Some(built) = s.shell_built.as_ref().filter(|built| built.target == target) {
+        let mut theirs = Vec::new();
+        push_shell_lines(s, &mut theirs, &built.items, "");
+        theirs.sort_by_key(|group| group.owner == shellmenu::WINDOWS_GROUP);
+        groups.extend(theirs);
     }
-
     groups
 }
 
@@ -6502,7 +6636,7 @@ fn customize_groups(s: &App) -> Vec<CustomGroup> {
 fn group_state(lines: &[CustomLine]) -> Option<bool> {
     let mut any_on = false;
     let mut any_off = false;
-    for line in lines.iter().filter(|line| line.load.is_none()) {
+    for line in lines {
         if line.shown { any_on = true } else { any_off = true }
     }
     match (any_on, any_off) {
@@ -6530,46 +6664,24 @@ fn tri_switch(p: Paint, state: Option<bool>) -> El {
     }
 }
 
-/// Switch one extension on or off. Loading is what makes its items readable, so
-/// this is deliberately a separate choice from showing an item.
-fn toggle_handler(s: &mut App, clsid: &str) {
-    if let Some(at) = s
-        .handler_loaded
-        .iter()
-        .position(|allowed| allowed.eq_ignore_ascii_case(clsid))
-    {
-        s.handler_loaded.remove(at);
-    } else {
-        s.handler_loaded.push(clsid.to_string());
-    }
+/// A customize-list tick box, filled when on.
+fn custom_check(p: Paint, on: bool) -> El {
+    el().size(17.0, 17.0)
+        .radius(4.0)
+        .border(p.hair, p.menu_line)
+        .fill(if on { p.accent_fill } else { Color::TRANSPARENT })
+        .center()
+        .child(if on {
+            ico(p, Ico::Check, 12.0, p.accent_ink)
+        } else {
+            el().size(12.0, 12.0)
+        })
 }
 
 /// One item row inside an owner group.
 fn custom_line(p: Paint, line: &CustomLine) -> El {
     let id = line.id.clone();
     let default_on = line.default_on;
-    let load = line.load.clone();
-    let check = if line.shown {
-        ico(p, Ico::Check, 12.0, p.accent_ink)
-    } else {
-        el().size(12.0, 12.0)
-    };
-    let mut label_row = row()
-        .grow(1.0)
-        .min_w(0.0)
-        .gap(6.0)
-        .items_center()
-        .child(
-            text(line.label.as_str())
-                .font(UI_TEXT)
-                .color(if load.is_some() && !line.shown { p.secondary } else { p.text })
-                .grow(1.0)
-                .min_w(0.0)
-                .truncate(),
-        );
-    if !line.caption.is_empty() {
-        label_row = label_row.child(text(line.caption.as_str()).font(CAPTION).color(p.tertiary));
-    }
     row()
         .w_full()
         .h(30.0)
@@ -6579,34 +6691,45 @@ fn custom_line(p: Paint, line: &CustomLine) -> El {
         .fill(Color::TRANSPARENT)
         .hover(p.hover)
         .items_center()
+        .child(custom_check(p, line.shown))
         .child(
-            el().size(17.0, 17.0)
-                .radius(4.0)
-                .border(p.hair, p.menu_line)
-                .fill(if line.shown { p.accent_fill } else { Color::TRANSPARENT })
-                .center()
-                .child(check),
+            text(line.label.as_str())
+                .font(UI_TEXT)
+                .color(p.text)
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate(),
         )
-        .child(label_row)
-        .on_press(move |s: &mut App| match &load {
-            Some(clsid) => toggle_handler(s, clsid),
-            None => toggle_menu_item(s, &id, default_on),
-        })
+        .on_press(move |s: &mut App| toggle_menu_item(s, &id, default_on))
 }
 
-/// One owner's block: a header that opens on hover, its tri-state switch, and
-/// its items once open.
+/// Open a closed group or close an open one.
+fn toggle_customize_group(s: &mut App, owner: &str) {
+    if let Some(at) = s.customize_expanded.iter().position(|name| name == owner) {
+        s.customize_expanded.remove(at);
+    } else {
+        s.customize_expanded.push(owner.to_string());
+    }
+}
+
+/// One owner's block: a header that opens and closes it on a click, its
+/// tri-state switch, and its items once open.
 fn customize_group(s: &App, p: Paint, group: &CustomGroup) -> El {
     let open = s.customize_expanded.iter().any(|name| name == &group.owner);
     let state = group_state(&group.lines);
-    let total = group.lines.iter().filter(|line| line.load.is_none()).count();
-    let on = group
+    let total = group.lines.len();
+    let on = group.lines.iter().filter(|line| line.shown).count();
+
+    // Flipping the owner sets every one of its items the same way.
+    let targets: Vec<(String, bool)> = group
         .lines
         .iter()
-        .filter(|line| line.load.is_none() && line.shown)
-        .count();
-
-    let mut header = row()
+        .map(|line| (line.id.clone(), line.default_on))
+        .collect();
+    let wanted = state != Some(true);
+    let owner = group.owner.clone();
+    let header = row()
+        .key(format!("customize-head:{}", group.owner))
         .w_full()
         .h(28.0)
         .px(6.0)
@@ -6626,32 +6749,20 @@ fn customize_group(s: &App, p: Paint, group: &CustomGroup) -> El {
                 .grow(1.0)
                 .min_w(0.0)
                 .truncate(),
-        );
-    if !group.caption.is_empty() {
-        header = header.child(text(group.caption.as_str()).font(CAPTION).color(p.tertiary));
-    }
-    if total > 0 {
-        header = header.child(
+        )
+        .child(
             text(format!("{on}/{total}"))
                 .font(CAPTION)
                 .color(p.tertiary),
-        );
-        // Flipping the owner sets every one of its items the same way.
-        let targets: Vec<(String, bool)> = group
-            .lines
-            .iter()
-            .filter(|line| line.load.is_none())
-            .map(|line| (line.id.clone(), line.default_on))
-            .collect();
-        let wanted = state != Some(true);
-        header = header.child(tri_switch(p, state).on_press(move |s: &mut App| {
+        )
+        .child(tri_switch(p, state).on_press(move |s: &mut App| {
             for (id, default_on) in &targets {
                 if item_shown(s, id, *default_on) != wanted {
                     toggle_menu_item(s, id, *default_on);
                 }
             }
-        }));
-    }
+        }))
+        .on_press(move |s: &mut App| toggle_customize_group(s, &owner));
 
     let mut block = col()
         .key(format!("customize-group:{}", group.owner))
@@ -6663,18 +6774,66 @@ fn customize_group(s: &App, p: Paint, group: &CustomGroup) -> El {
             block = block.child(custom_line(p, line));
         }
     }
-    // Hovering anywhere in the block, header or items, keeps it open; leaving
-    // closes it, which is how the shell's own cascades behave.
-    let hovered = group.owner.clone();
-    block.on_hover_change(move |s: &mut App, inside, _tx: &mut Tx| {
-        if inside {
-            if !s.customize_expanded.iter().any(|name| name == &hovered) {
-                s.customize_expanded.push(hovered.clone());
-            }
-        } else {
-            s.customize_expanded.retain(|name| name != &hovered);
-        }
-    })
+    block
+}
+
+/// The switch that lets Lyre read Windows' menu, and what that read is doing.
+fn shell_menu_switch(s: &App, p: Paint) -> El {
+    let mut lines = col()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(2.0)
+        .child(
+            text("Show items from Windows and other apps")
+                .font(UI_TEXT)
+                .color(p.text),
+        );
+    let status = if !s.shell_menu {
+        "Lists what Explorer's menu has, such as Bitdefender's scan or 7-Zip. Lyre loads those apps' menu extensions to read it.".to_string()
+    } else if let Some(err) = &s.shell_error {
+        err.clone()
+    } else if s.shell_pending.is_some() {
+        "Reading Windows' menu…".to_string()
+    } else {
+        "Turned-on items appear in Lyre's menu, below its own.".to_string()
+    };
+    lines = lines.child(text(status).font(CAPTION).color(p.tertiary));
+    row()
+        .key("customize-shell")
+        .w_full()
+        .px(6.0)
+        .py(6.0)
+        .gap(10.0)
+        .radius(4.0)
+        .hover(p.hover)
+        .items_center()
+        .child(custom_check(p, s.shell_menu))
+        .child(lines)
+        .on_press(|s: &mut App| {
+            s.shell_menu = !s.shell_menu;
+            s.shell_built = None;
+            s.shell_pending = None;
+            s.shell_error = None;
+        })
+}
+
+/// One tab of the customize dialog.
+fn customize_tab(s: &App, p: Paint, tab: MenuScope, label: &str) -> El {
+    let on = s.customize_tab == tab;
+    row()
+        .key(format!("customize-tab:{label}"))
+        .h(30.0)
+        .px(14.0)
+        .radius(4.0)
+        .fill(if on { p.rail_sel } else { Color::TRANSPARENT })
+        .hover(p.hover)
+        .center()
+        .child(
+            text(label)
+                .font(if on { GROUP_TEXT } else { UI_TEXT })
+                .color(p.text),
+        )
+        .on_press(move |s: &mut App| s.customize_tab = tab)
 }
 
 /// A modal dialog toggling which context-menu items appear; choices persist.
@@ -7277,7 +7436,16 @@ fn customize_dialog(s: &App, p: Paint) -> El {
     }
     let groups = customize_groups(s);
     let mut list = col().key("customize-list").w_full().gap(10.0);
-    for group in &groups {
+    let mut groups = groups.iter();
+    // Lyre's own items, then the switch for Windows' items, then those.
+    if let Some(lyre) = groups.next() {
+        list = list.child(customize_group(s, p, lyre));
+    }
+    // Only Windows has a menu of other programs' items to read.
+    if cfg!(target_os = "windows") {
+        list = list.child(shell_menu_switch(s, p));
+    }
+    for group in groups {
         list = list.child(customize_group(s, p, group));
     }
 
@@ -7294,7 +7462,14 @@ fn customize_dialog(s: &App, p: Paint) -> El {
     )
     .child(text("Customize context menu").font(TILE_TEXT).color(p.text))
     .child(
-        text("Hover an owner to open it. Items marked Shift need Shift held.")
+        row()
+            .key("customize-tabs")
+            .gap(4.0)
+            .child(customize_tab(s, p, MenuScope::Items, "Files and folders"))
+            .child(customize_tab(s, p, MenuScope::Background, "Empty space")),
+    )
+    .child(
+        text("Click a group to open it. Tick the items the menu should show.")
             .font(CAPTION)
             .color(p.tertiary),
     )
@@ -13115,11 +13290,7 @@ fn main() {
             }),
             ("customize", |s| {
                 load(s, Fixture::Downloads);
-                s.customize_open = true;
-                s.customize_path = Some(s.root.to_string_lossy().into_owned());
-                s.customize_is_dir = true;
-                s.customize_background = true;
-                s.customize_expanded.push("Lyre".into());
+                open_customize(s, None, MenuScope::Items);
             }),
             ("context", |s| {
                 load(s, Fixture::Downloads);
@@ -13397,49 +13568,53 @@ mod customize_tests {
         assert_ne!(prefs_signature(&s), base, "effects are part of the saved state");
     }
 
-    /// The reported bug: an extension had to be allowed again after every
-    /// restart. This round-trips the real save and restore through a store of its
-    /// own, so it neither depends on nor disturbs the person's settings.
+    /// Letting Lyre read Windows' menu is a preference, not a session setting:
+    /// a switch forgotten on restart would be pointless. This round-trips the
+    /// real save and restore through a store of its own, so it neither depends
+    /// on nor disturbs the person's settings.
     #[test]
-    fn an_allowed_extension_survives_a_restart() {
+    fn reading_windows_menu_survives_a_restart() {
         let store = "lyre-rune-prefs-test";
-        let clsid = "{23170F69-40C1-278A-1000-000100020000}".to_string();
-
         let mut before = init();
-        before.handler_loaded = vec![clsid.clone()];
+        before.shell_menu = true;
+        before.menu_shown = vec!["shell|t:scan with bitdefender".into()];
         persist_to(&before, store);
 
-        // A fresh launch, reading that store back.
         let mut after = init();
-        after.handler_loaded.clear();
+        after.shell_menu = false;
+        after.menu_shown.clear();
         load_prefs_from(&mut after, store);
-        assert_eq!(after.handler_loaded, vec![clsid]);
+        assert!(after.shell_menu);
+        assert_eq!(after.menu_shown, vec!["shell|t:scan with bitdefender".to_string()]);
 
-        // Leave nothing behind in the test store.
         let mut prefs = rune::prefs::Prefs::open(store);
-        let _ = prefs.set("handler_loaded", &Vec::<String>::new());
+        let _ = prefs.remove("shell_menu");
+        let _ = prefs.remove("menu_shown");
     }
 
-    /// Allowing an extension is a preference, not a session setting: it used to
-    /// be forgotten on restart, which made the switch pointless.
+    /// Someone who had allowed an extension under the old per-extension switch
+    /// keeps third-party items without being asked again.
     #[test]
-    fn allowing_an_extension_is_part_of_the_saved_state() {
+    fn an_allowed_extension_turns_on_reading_windows_menu() {
+        let store = "lyre-rune-prefs-migrate-test";
+        let mut prefs = rune::prefs::Prefs::open(store);
+        let _ = prefs.remove("shell_menu");
+        let _ = prefs.set("handler_loaded", &vec!["{23170F69-40C1-278A-1000-000100020000}".to_string()]);
+        drop(prefs);
         let mut s = init();
-        let before = prefs_signature(&s);
-        s.handler_loaded
-            .push("{23170F69-40C1-278A-1000-000100020000}".into());
-        assert_ne!(
-            prefs_signature(&s),
-            before,
-            "changing it has to trigger the save"
-        );
+        s.shell_menu = false;
+        load_prefs_from(&mut s, store);
+        assert!(s.shell_menu);
+        let mut prefs = rune::prefs::Prefs::open(store);
+        let _ = prefs.remove("handler_loaded");
     }
 
-    /// The menu has to carry the extension's items, and they have to be read for
-    /// the whole selection rather than the item under the pointer.
+    /// Windows' real menu, read for a selection of three files: it has to come
+    /// back, carry Windows' own commands by their verbs, and list them in the
+    /// customize dialog.
     #[test]
-    fn a_loaded_extension_survives_a_multi_file_selection() {
-        let dir = std::env::temp_dir().join(format!("lyre-multi-{}", std::process::id()));
+    fn windows_menu_is_read_for_the_whole_selection() {
+        let dir = std::env::temp_dir().join(format!("lyre-shellmenu-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let paths: Vec<String> = (0..3)
@@ -13449,110 +13624,230 @@ mod customize_tests {
                 file.to_string_lossy().into_owned()
             })
             .collect();
-
-        // What the customize dialog offers for the same selection.
-        let mut s = init();
-        s.customize_path = Some(paths[0].clone());
-        let groups = customize_groups(&s);
-        let Some(index) = groups
-            .iter()
-            .position(|group| group.owner.to_lowercase().contains("7-zip"))
-        else {
-            std::fs::remove_dir_all(&dir).ok();
-            return;
+        let target = shellmenu::Target {
+            paths: paths.clone(),
+            background: false,
         };
-        s.handler_loaded.push(groups[index].lines[0].load.clone().unwrap());
-
-        // Reading it for three files at once still names its commands.
-        let rows = menu_handlers(&s, &paths, false, false);
-        let children: Vec<&shell::Verb> = rows.iter().flat_map(|row| row.children.iter()).collect();
-        assert!(
-            children
-                .iter()
-                .any(|item| item.label.to_lowercase().contains("archive")),
-            "a multiple selection should still offer the archive commands: {:?}",
-            children.iter().map(|item| &item.label).collect::<Vec<_>>()
-        );
-
-        // And context actions cover the selection, not just the clicked item.
-        s.selected = vec![0, 1, 2];
-        assert_eq!(context_paths(&s, 1).len(), 3);
-        // An item outside the selection is on its own.
-        if let Some(entry) = s.entries.get(2) {
-            s.selected = vec![0];
-            assert_eq!(context_paths(&s, 2), vec![entry.path.clone()]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        shellmenu::build(target.clone(), move |answer| {
+            let _ = tx.send(answer);
+        });
+        let built = rx
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("the shell thread answers")
+            .expect("Windows has a menu for three text files");
+        let ids: Vec<&str> = built
+            .items
+            .iter()
+            .flat_map(|item| item.flatten())
+            .map(|item| item.id.as_str())
+            .collect();
+        for verb in ["shell|v:copy", "shell|v:delete", "shell|v:properties"] {
+            assert!(ids.contains(&verb), "{verb} missing from {ids:?}");
         }
+
+        let mut s = init();
+        s.shell_menu = true;
+        s.customize_open = true;
+        s.customize_item = Some(paths[0].clone());
+        s.customize_tab = MenuScope::Items;
+        s.shell_built = Some(shellmenu::Built {
+            target: shellmenu::Target {
+                paths: vec![paths[0].clone()],
+                background: false,
+            },
+            ..built
+        });
+        let groups = customize_groups(&s);
+        let windows = groups
+            .iter()
+            .find(|group| group.owner == shellmenu::WINDOWS_GROUP)
+            .expect("Windows' own commands are a group");
+        assert!(windows.lines.iter().any(|line| line.id == "shell|v:copy"));
+        assert_eq!(groups.last().map(|group| group.owner.as_str()), Some(shellmenu::WINDOWS_GROUP));
 
         std::fs::remove_dir_all(&dir).ok();
     }
+}
 
-    /// The dialog has to list what actually exists, including the extensions
-    /// that draw their own items, which the old flat list never showed at all.
+#[cfg(test)]
+mod menu_custom_tests {
+    use super::*;
+
+    fn leaf(id: &str, label: &str, group: &str) -> shellmenu::Item {
+        shellmenu::Item {
+            id: id.into(),
+            label: label.into(),
+            group: group.into(),
+            enabled: true,
+            command: shellmenu::Command::Menu(1),
+            children: Vec::new(),
+        }
+    }
+
+    fn fake_menu(s: &mut App) {
+        let target = customize_target(s);
+        s.shell_built = Some(shellmenu::Built {
+            target,
+            session: 1,
+            items: vec![
+                leaf("shell|v:copy", "Copy", shellmenu::WINDOWS_GROUP),
+                leaf("shell|t:scan with bitdefender", "Scan with Bitdefender", shellmenu::OTHER_GROUP),
+                shellmenu::Item {
+                    id: "shell|t:7-zip".into(),
+                    label: "7-Zip".into(),
+                    group: "7-Zip".into(),
+                    enabled: true,
+                    command: shellmenu::Command::None,
+                    children: vec![
+                        leaf("shell|t:7-zip > open archive", "Open archive", "7-Zip"),
+                        shellmenu::Item {
+                            id: "shell|t:7-zip > crc sha".into(),
+                            label: "CRC SHA".into(),
+                            group: "7-Zip".into(),
+                            enabled: true,
+                            command: shellmenu::Command::None,
+                            children: vec![leaf("shell|t:7-zip > crc sha > crc-32", "CRC-32", "7-Zip")],
+                        },
+                    ],
+                },
+            ],
+        });
+    }
+
+    /// The dialog used to miss items the menu has: every one of Lyre's own
+    /// items is listed on one tab or the other, and every switch the menu reads
+    /// is one the dialog offers.
     #[test]
-    fn groups_cover_lyre_verbs_and_extensions() {
-        let dir = std::env::temp_dir().join(format!("lyre-customize-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("probe.txt");
-        std::fs::write(&file, b"x").unwrap();
-
+    fn every_lyre_item_can_be_switched() {
         let mut s = init();
-        // Start from nothing allowed: the saved settings may already hold an
-        // extension the person switched on.
-        s.handler_loaded.clear();
-        s.customize_open = true;
-        s.customize_path = Some(file.to_string_lossy().into_owned());
-        s.customize_is_dir = false;
-        s.customize_background = false;
+        let mut listed: Vec<String> = Vec::new();
+        for tab in [MenuScope::Items, MenuScope::Background] {
+            s.customize_tab = tab;
+            let groups = customize_groups(&s);
+            assert_eq!(groups[0].owner, LYRE_GROUP);
+            listed.extend(groups[0].lines.iter().map(|line| line.id.clone()));
+        }
+        let all: Vec<String> = CUSTOM_ITEMS.iter().map(|(id, _, _)| id.to_string()).collect();
+        assert_eq!(listed, all);
+        for id in ["open-location", "sort", "view"] {
+            assert!(all.iter().any(|known| known == id), "{id} has no switch");
+        }
 
+        let source = include_str!("main.rs");
+        // Spelled in pieces so this line is not itself a match.
+        let needle = format!("{}{}(s, \"", "menu_", "visible");
+        for part in source.split(needle.as_str()).skip(1) {
+            let id = part.split('"').next().unwrap_or("");
+            assert!(all.iter().any(|known| known == id), "the menu reads {id}, which the dialog cannot switch");
+        }
+    }
+
+    /// Groups open and close on a click. They used to open on hover, which made
+    /// the list grow and shrink under the pointer and broke scrolling.
+    #[test]
+    fn a_group_opens_and_closes_on_click() {
+        let mut s = init();
+        open_customize(&mut s, None, MenuScope::Items);
+        assert_eq!(s.customize_expanded, vec![LYRE_GROUP.to_string()]);
+        toggle_customize_group(&mut s, "7-Zip");
+        assert!(s.customize_expanded.iter().any(|name| name == "7-Zip"));
+        toggle_customize_group(&mut s, "7-Zip");
+        assert!(!s.customize_expanded.iter().any(|name| name == "7-Zip"));
+    }
+
+    /// Windows' items are listed by owner, a submenu under its own name with
+    /// deeper levels spelled out, and Windows' own commands last.
+    #[test]
+    fn windows_items_are_grouped_by_owner() {
+        let mut s = init();
+        // The saved settings may already hold choices of the person's own.
+        s.menu_shown.clear();
+        s.shell_menu = true;
+        open_customize(&mut s, Some(std::env::temp_dir().to_string_lossy().into_owned()), MenuScope::Items);
+        fake_menu(&mut s);
         let groups = customize_groups(&s);
-        let lyre = groups
-            .iter()
-            .find(|group| group.owner == "Lyre")
-            .expect("Lyre's own items are always a group");
-        assert_eq!(lyre.lines.len(), CUSTOM_ITEMS.len());
+        let owners: Vec<&str> = groups.iter().map(|group| group.owner.as_str()).collect();
+        assert_eq!(owners, vec![LYRE_GROUP, shellmenu::OTHER_GROUP, "7-Zip", shellmenu::WINDOWS_GROUP]);
+        let zip = &groups[2];
+        let labels: Vec<&str> = zip.lines.iter().map(|line| line.label.as_str()).collect();
+        assert_eq!(labels, vec!["Open archive", "CRC SHA › CRC-32"]);
+        assert!(groups.iter().skip(1).all(|group| group.lines.iter().all(|line| !line.shown)));
 
-        let Some(index) = groups
-            .iter()
-            .position(|group| group.owner.to_lowercase().contains("7-zip"))
-        else {
-            // A machine without 7-Zip can still check the rest.
-            std::fs::remove_dir_all(&dir).ok();
-            return;
-        };
+        // Nothing of Windows' is listed until the person allows reading it.
+        s.shell_menu = false;
+        assert_eq!(customize_groups(&s).len(), 1);
+    }
 
-        // Before it is allowed to load, the extension offers only that choice.
+    /// Third-party items are off until turned on, and a right-click asks
+    /// Windows for nothing until one is.
+    #[test]
+    fn windows_items_are_opt_in() {
+        let mut s = init();
+        // The saved settings may already hold choices of the person's own.
+        s.menu_shown.clear();
+        s.shell_menu = true;
+        s.view = View::Files;
+        s.menu = Some(Menu::Context { scope: CtxScope::Background, target: 0, x: 0.0, y: 0.0 });
+        sync_shell_menu(&mut s);
+        assert!(s.shell_pending.is_none(), "nothing is on, so nothing is read");
+
+        s.menu_shown.push("shell|t:scan with bitdefender".into());
+        sync_shell_menu(&mut s);
+        let target = s.shell_pending.clone().expect("an item is on, so the menu is read");
+        assert!(target.background);
+
+        // The answer is matched to what was asked; on systems without a shell
+        // menu it is an error the dialog shows.
+        let deadline = Instant::now() + std::time::Duration::from_secs(30);
+        while s.shell_pending.is_some() && Instant::now() < deadline {
+            drain_shell_menu(&mut s);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(s.shell_pending.is_none());
+        #[cfg(not(target_os = "windows"))]
+        assert!(s.shell_error.is_some());
+    }
+
+    /// Only the items turned on reach the menu, and a submenu shows as a heading
+    /// only when something under it is on.
+    #[test]
+    fn only_turned_on_items_reach_the_menu() {
+        let mut s = init();
+        // The saved settings may already hold choices of the person's own.
+        s.menu_shown.clear();
+        s.shell_menu = true;
+        open_customize(&mut s, None, MenuScope::Items);
+        fake_menu(&mut s);
+        let items = s.shell_built.as_ref().unwrap().items.clone();
+        let p = paint(&s, 1.0);
+        let mut rows = Vec::new();
+        let mut h = 0.0;
+        push_shell_rows(&s, p, &items, &mut rows, &mut h);
+        assert!(rows.is_empty());
+
+        s.menu_shown.push("shell|t:scan with bitdefender".into());
+        s.menu_shown.push("shell|t:7-zip > crc sha > crc-32".into());
+        push_shell_rows(&s, p, &items, &mut rows, &mut h);
+        // Scan, the 7-Zip heading, the CRC SHA heading, CRC-32.
+        assert_eq!(rows.len(), 4);
+    }
+
+    /// Choices made under the old registry list carry over where Windows' menu
+    /// names the same item.
+    #[test]
+    fn old_choices_carry_over() {
+        let migrated = migrate_menu_shown(vec![
+            "verb|file|Open_in_Terminal".into(),
+            "verb|folder|open_in_terminal".into(),
+            "verb|file|parent/child".into(),
+            "handler|{23170F69-40C1-278A-1000-000100020000}|Add to archive...".into(),
+            "shell|t:scan with bitdefender".into(),
+        ]);
         assert_eq!(
-            groups[index].lines.len(),
-            1,
-            "an unloaded extension lists only its switch"
+            migrated,
+            vec!["shell|v:open_in_terminal".to_string(), "shell|t:scan with bitdefender".to_string()]
         );
-        let clsid = groups[index].lines[0]
-            .load
-            .clone()
-            .expect("the row switches loading");
-
-        // Once allowed, its real items are there.
-        s.handler_loaded.push(clsid);
-        let groups = customize_groups(&s);
-        let ext = groups
-            .iter()
-            .find(|group| group.owner.to_lowercase().contains("7-zip"))
-            .unwrap();
-        assert!(
-            ext.lines.len() > 5,
-            "7-Zip should list its items, got {}",
-            ext.lines.len()
-        );
-        assert!(
-            ext.lines
-                .iter()
-                .any(|line| line.load.is_none() && line.label.to_lowercase().contains("archive")),
-            "the archive items should be named: {:?}",
-            ext.lines.iter().map(|line| &line.label).collect::<Vec<_>>()
-        );
-
-        std::fs::remove_dir_all(&dir).ok();
     }
 }
 
@@ -17109,7 +17404,7 @@ mod theme_ui_tests {
             "pinned",
             "menu_hidden",
             "menu_shown",
-            "handler_loaded",
+            "shell_menu",
             "hidden_places",
             "update_check_startup",
             "prompt_default_manager",

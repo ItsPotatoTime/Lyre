@@ -35,6 +35,8 @@ windows = { version = "0.62", features = [
     "Win32_Graphics_Gdi",
     "Win32_UI_Shell",
     "Win32_UI_Shell_Common",
+    # Windows' right-click menu, read on its own thread (shellmenu.rs).
+    "Win32_UI_WindowsAndMessaging",
 ] }
 # `#[implement]` expands to paths in this crate, so it is a real dependency.
 windows-core = "0.62"

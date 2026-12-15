@@ -249,11 +249,11 @@ Platform differences are real and are described in
   the desktop portal for their file chooser, which Lyre does not provide yet.
 - Open with hands off to the system picker on Windows, and reads `.desktop`
   entries on Linux, where the default is set through `xdg-mime`.
-- The items other programs add to the system's context menu are a Windows
-  feature, and all of them start off until switched on in "Customize this menu".
-  Linux and macOS say so in their own words and show only Lyre's own items. When
-  a Windows registration exists but cannot be read, or belongs to the Windows 11
-  modern menu, the customise list names it instead of quietly leaving it out.
+- The items other programs add to the system's context menu (Bitdefender's
+  scan, 7-Zip, Windows 11 app commands) are a Windows feature. Lyre reads them
+  from Windows' own menu once "Show items from Windows and other apps" is ticked
+  in "Customize context menu", and every one starts off until switched on there.
+  Linux and macOS show only Lyre's own items.
   [Platform detail](docs/platforms.md#context-menu-items-from-other-programs)
 - Dragging out and dropping back in are implemented directly against the shell,
   in `rune-ui/src/osdrag.rs`, which supplies the shell's own data object and a
@@ -285,8 +285,8 @@ interface does not have it.
 ```
 rune-ui/
   src/main.rs           the window: chrome, rows, menus, dialogs, shortcuts
-  src/shell.rs          registry verbs, Open with, running through the shell
-  src/handlers.rs       third-party menu extensions, loaded on request
+  src/shell.rs          Open with and opening files through the shell
+  src/shellmenu.rs      Windows' right-click menu, read on its own thread
   src/osdrag.rs         drag out to the shell, and drops back in
   src/fileops.rs        copy, move, delete, rename, conflicts, progress
   src/search.rs         matching, ranking, the walk

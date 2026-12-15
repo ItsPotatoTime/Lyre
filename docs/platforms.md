@@ -240,6 +240,12 @@ third-party code. So:
 - Nothing is read until "Show items from Windows and other apps" is ticked in
   "Customize context menu". A right-click asks Windows only once at least one of
   its items is turned on.
+- A right-click reads only what its turned-on items need: a submenu such as
+  "Send to" or "Open with" is opened only when it holds one, the classic menu is
+  skipped when only Windows 11 app commands are on, and only those commands'
+  classes are created. The menu waits up to 400 ms for them so it opens complete
+  instead of growing, and a read is reused for ten seconds on the same items.
+  The shell thread starts, and the package manifests are read, at launch.
 - All of it runs on a shell thread of its own, a single-threaded apartment with a
   message pump, never on the UI thread. A job running longer than three seconds
   is taken as stuck, and later jobs get a fresh thread.

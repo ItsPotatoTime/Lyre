@@ -193,18 +193,51 @@ pub fn stable_label(label: &str) -> String {
     out.to_lowercase()
 }
 
-/// The identity a classic menu item is remembered by: its canonical verb when
-/// it has one, which survives a language change, else where it sits and what it
-/// says.
+/// The identity a classic menu item is remembered by: a top-level item's
+/// canonical verb when it has one, which survives a language change, else where
+/// it sits and what it says. An item inside a submenu is always known by its
+/// path, so a read can tell from the ids alone which submenus it needs.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub fn item_id(parents: &[String], label: &str, verb: &str) -> String {
     let verb = verb.trim();
-    if !verb.is_empty() && !verb.starts_with('{') {
+    if parents.is_empty() && !verb.is_empty() && !verb.starts_with('{') {
         return format!("shell|v:{}", verb.to_lowercase());
     }
     let mut path: Vec<String> = parents.iter().map(|parent| stable_label(parent)).collect();
     path.push(stable_label(label));
     format!("shell|t:{}", path.join(" > "))
+}
+
+/// What a read is for: `None` reads everything, for the customize dialog;
+/// otherwise only what these ids need, for a right-click. Reading less is what
+/// keeps a right-click quick: filling "Send to" and "Open with" alone takes
+/// longer than everything else, and a packaged command may start its app's
+/// server.
+pub type Wanted = Option<Vec<String>>;
+
+/// Whether any wanted item sits in Windows' classic menu.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub fn wants_classic(wanted: &Wanted) -> bool {
+    wanted.as_ref().is_none_or(|ids| {
+        ids.iter()
+            .any(|id| id.starts_with("shell|v:") || id.starts_with("shell|t:"))
+    })
+}
+
+/// Whether a submenu with this id holds a wanted item.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub fn wants_inside(wanted: &Wanted, id: &str) -> bool {
+    let prefix = format!("{id} > ");
+    wanted
+        .as_ref()
+        .is_none_or(|ids| ids.iter().any(|known| known.starts_with(&prefix)))
+}
+
+/// Whether a packaged command with this id, or one of its subcommands, is
+/// wanted.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub fn wants_command(wanted: &Wanted, id: &str) -> bool {
+    wanted.as_ref().is_none_or(|ids| ids.iter().any(|known| known == id) || wants_inside(wanted, id))
 }
 
 /// Who a top-level item is listed under: a submenu under its own name, one of
@@ -393,15 +426,18 @@ pub fn applies(types: &[String], target: &Target) -> bool {
 // ------------------------------------------------------------- platforms ----
 
 #[cfg(target_os = "windows")]
-pub use win::{build, invoke};
+pub use win::{build, invoke, warm};
 
 /// No other system has a menu extension model to read: the menu Lyre draws is
 /// all there is.
 #[cfg(not(target_os = "windows"))]
-pub fn build(target: Target, done: impl FnOnce(Result<Built, String>) + Send + 'static) {
-    let _ = target;
+pub fn build(target: Target, wanted: Wanted, done: impl FnOnce(Result<Built, String>) + Send + 'static) {
+    let _ = (target, wanted);
     done(Err("Only Windows has a shell menu to read.".into()));
 }
+
+#[cfg(not(target_os = "windows"))]
+pub fn warm() {}
 
 #[cfg(not(target_os = "windows"))]
 pub fn invoke(
@@ -703,13 +739,29 @@ mod win {
     struct Session {
         id: u64,
         target: Target,
-        menu: IContextMenu,
+        /// Windows' classic menu, unless only packaged commands were read.
+        menu: Option<IContextMenu>,
         popup: HMENU,
         packaged: Vec<IExplorerCommand>,
     }
 
+    impl Session {
+        fn packaged_only(target: &Target, packaged: Vec<IExplorerCommand>) -> Result<Session, String> {
+            Ok(Session {
+                id: NEXT_SESSION.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+                target: target.clone(),
+                menu: None,
+                popup: HMENU::default(),
+                packaged,
+            })
+        }
+    }
+
     impl Drop for Session {
         fn drop(&mut self) {
+            if self.popup.is_invalid() {
+                return;
+            }
             // SAFETY: the popup was created for this session and nothing else
             // holds it.
             unsafe {
@@ -788,6 +840,7 @@ mod win {
         popup: HMENU,
         parents: &mut Vec<String>,
         group: Option<&str>,
+        wanted: &super::Wanted,
     ) -> Vec<Item> {
         let mut items = Vec::new();
         let mut verbs = Vec::new();
@@ -819,10 +872,15 @@ mod win {
                 if parents.len() as u32 >= MAX_DEPTH {
                     continue;
                 }
+                // A submenu is only opened when it holds something wanted:
+                // opening is what makes "Send to" and "Open with" fill.
+                if !super::wants_inside(wanted, &super::item_id(parents, &label, "")) {
+                    continue;
+                }
                 open_submenu(cm3, cm2, info.hSubMenu, pos as u32);
                 let own_group = group.map(str::to_string).unwrap_or_else(|| label.clone());
                 parents.push(label.clone());
-                let children = read_menu(menu, cm3, cm2, info.hSubMenu, parents, Some(&own_group));
+                let children = read_menu(menu, cm3, cm2, info.hSubMenu, parents, Some(&own_group), wanted);
                 parents.pop();
                 if children.is_empty() {
                     continue;
@@ -978,10 +1036,11 @@ mod win {
     }
 
     /// The packaged commands that show for this target.
-    fn packaged(target: &Target, kept: &mut Vec<IExplorerCommand>) -> Vec<Item> {
+    fn packaged(target: &Target, wanted: &super::Wanted, kept: &mut Vec<IExplorerCommand>) -> Vec<Item> {
         let declared: Vec<&super::Declared> = declared()
             .iter()
             .filter(|declared| super::applies(&declared.types, target))
+            .filter(|declared| super::wants_command(wanted, &packaged_id(&declared.clsid)))
             .collect();
         if declared.is_empty() {
             return Vec::new();
@@ -1001,12 +1060,24 @@ mod win {
             let Ok(command) = command else {
                 continue;
             };
-            let id = format!("shell|p:{}", declared.clsid.to_lowercase());
+            let id = packaged_id(&declared.clsid);
             if let Some(item) = packaged_item(command, &items, None, &id, super::PACKAGED_GROUP, kept) {
                 found.push(item);
             }
         }
         found
+    }
+
+    fn packaged_id(clsid: &str) -> String {
+        format!("shell|p:{}", clsid.to_lowercase())
+    }
+
+    /// Have the shell thread started and the package manifests read before the
+    /// first right-click needs them.
+    pub fn warm() {
+        let _ = submit(Box::new(|| {
+            let _ = declared();
+        }));
     }
 
     // -------------------------------------------------------- build / run ----
@@ -1015,7 +1086,15 @@ mod win {
         HWND(crate::frame::hwnd().unwrap_or(0) as *mut c_void)
     }
 
-    fn build_now(target: &Target) -> Result<(Session, Vec<Item>), String> {
+    fn build_now(target: &Target, wanted: &super::Wanted) -> Result<(Session, Vec<Item>), String> {
+        // Only packaged commands are wanted: Windows' classic menu, and every
+        // extension it loads, is skipped.
+        if !super::wants_classic(wanted) {
+            let mut kept = Vec::new();
+            let items = packaged(target, wanted, &mut kept);
+            pin_loaded();
+            return Ok((Session::packaged_only(target, kept)?, items));
+        }
         let menu = context_menu(target, owner())?;
         // SAFETY: the popup is owned by the session from here on, which
         // destroys it; the command range is Explorer's.
@@ -1023,25 +1102,23 @@ mod win {
         let mut session = Session {
             id: NEXT_SESSION.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             target: target.clone(),
-            menu,
+            menu: Some(menu.clone()),
             popup,
             packaged: Vec::new(),
         };
         // SAFETY: as above.
         unsafe {
-            session
-                .menu
-                .QueryContextMenu(popup, 0, ID_FIRST, ID_LAST, CMF_NORMAL | CMF_EXPLORE)
+            menu.QueryContextMenu(popup, 0, ID_FIRST, ID_LAST, CMF_NORMAL | CMF_EXPLORE)
                 .ok()
                 .map_err(|err| format!("Windows could not build its menu: {err}"))?;
         }
-        let cm3: Option<IContextMenu3> = session.menu.cast().ok();
-        let cm2: Option<IContextMenu2> = session.menu.cast().ok();
+        let cm3: Option<IContextMenu3> = menu.cast().ok();
+        let cm2: Option<IContextMenu2> = menu.cast().ok();
         // Explorer "opens" the top menu too before it is read.
         open_submenu(cm3.as_ref(), cm2.as_ref(), popup, 0);
-        let mut items = read_menu(&session.menu, cm3.as_ref(), cm2.as_ref(), popup, &mut Vec::new(), None);
+        let mut items = read_menu(&menu, cm3.as_ref(), cm2.as_ref(), popup, &mut Vec::new(), None, wanted);
         // A packaged command whose classic twin is already there adds nothing.
-        let mut packaged_items = packaged(target, &mut session.packaged);
+        let mut packaged_items = packaged(target, wanted, &mut session.packaged);
         packaged_items.retain(|item| !items.iter().any(|known| known.label.eq_ignore_ascii_case(&item.label)));
         items.extend(packaged_items);
         pin_loaded();
@@ -1066,11 +1143,11 @@ mod win {
 
     /// Read Windows' menu for the target on the shell thread; `done` gets it
     /// there.
-    pub fn build(target: Target, done: impl FnOnce(Result<Built, String>) + Send + 'static) {
+    pub fn build(target: Target, wanted: super::Wanted, done: impl FnOnce(Result<Built, String>) + Send + 'static) {
         let done = once(done);
         let job_done = done.clone();
         let sent = submit(Box::new(move || {
-            let answer = build_now(&target).map(|(session, items)| {
+            let answer = build_now(&target, &wanted).map(|(session, items)| {
                 let id = session.id;
                 keep(session);
                 Built {
@@ -1123,11 +1200,11 @@ mod win {
                 };
                 // SAFETY: the command id comes from this session's own menu,
                 // and `info` and the strings it points at outlive the call.
-                unsafe {
-                    session
-                        .menu
-                        .InvokeCommand(&info as *const CMINVOKECOMMANDINFOEX as *const CMINVOKECOMMANDINFO)
-                }
+                let menu = session
+                    .menu
+                    .as_ref()
+                    .ok_or_else(|| "That menu was not read.".to_string())?;
+                unsafe { menu.InvokeCommand(&info as *const CMINVOKECOMMANDINFOEX as *const CMINVOKECOMMANDINFO) }
                 .map_err(|err| format!("Windows could not run that item: {err}"))
             }
             Command::Packaged(index) => {
@@ -1171,7 +1248,7 @@ mod win {
                     drop(live);
                     answer
                 }
-                None => match build_now(&target) {
+                None => match build_now(&target, &Some(vec![item.id.clone()])) {
                     Ok((fresh, items)) => match find(&items, &item.id) {
                         Some(command) => run(&fresh, command),
                         None => Err(format!("\"{}\" is no longer in Windows' menu.", item.label)),
@@ -1215,6 +1292,35 @@ mod tests {
             item_id(&[], "Scan with Bitdefender", "{01234567-89AB-CDEF-0123-456789ABCDEF}"),
             "shell|t:scan with bitdefender"
         );
+    }
+
+    #[test]
+    fn an_item_inside_a_submenu_is_known_by_its_path() {
+        assert_eq!(item_id(&["Send to".into()], "Desktop", "desktop"), "shell|t:send to > desktop");
+    }
+
+    /// A right-click reads only what the turned-on items need.
+    #[test]
+    fn a_read_takes_only_what_is_wanted() {
+        let everything: Wanted = None;
+        assert!(wants_classic(&everything));
+        assert!(wants_inside(&everything, "shell|t:send to"));
+        assert!(wants_command(&everything, "shell|p:{1}"));
+
+        let scan: Wanted = Some(vec!["shell|p:{325c7be3}".into()]);
+        assert!(!wants_classic(&scan), "a packaged command alone skips the classic menu");
+        assert!(wants_command(&scan, "shell|p:{325c7be3}"));
+        assert!(!wants_command(&scan, "shell|p:{11111111}"));
+
+        let zip: Wanted = Some(vec!["shell|t:7-zip > crc sha > crc-32".into(), "shell|v:copy".into()]);
+        assert!(wants_classic(&zip));
+        assert!(wants_inside(&zip, "shell|t:7-zip"));
+        assert!(wants_inside(&zip, "shell|t:7-zip > crc sha"));
+        assert!(!wants_inside(&zip, "shell|t:send to"), "Send to is never filled for nothing");
+        assert!(!wants_inside(&zip, "shell|t:7-zip > crc"), "a name that merely starts the same is another submenu");
+
+        let sub: Wanted = Some(vec!["shell|p:{1} > scan".into()]);
+        assert!(wants_command(&sub, "shell|p:{1}"));
     }
 
     #[test]

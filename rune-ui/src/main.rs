@@ -554,7 +554,7 @@ impl Transfer {
 /// What the shell-menu thread reports back.
 enum ShellMsg {
     /// Windows' menu for a target, or why it could not be read.
-    Built(shellmenu::Target, Result<shellmenu::Built, String>),
+    Built(shellmenu::Target, shellmenu::Wanted, Result<shellmenu::Built, String>),
     /// An item of it ran, or why it did not.
     Ran(Result<(), String>),
 }
@@ -983,10 +983,17 @@ struct App {
     /// other programs' items (Bitdefender, 7-Zip) are read. Off until the person
     /// turns it on: asking loads every installed shell extension into Lyre.
     shell_menu: bool,
-    /// The last Windows menu read, for the open menu or the customize dialog.
+    /// The last Windows menu read, for the open menu or the customize dialog,
+    /// what it was read for, and when.
     shell_built: Option<shellmenu::Built>,
-    /// The target a read is under way for.
-    shell_pending: Option<shellmenu::Target>,
+    shell_built_wanted: shellmenu::Wanted,
+    shell_built_at: Option<Instant>,
+    /// The target and items a read is under way for.
+    shell_pending: Option<(shellmenu::Target, shellmenu::Wanted)>,
+    /// Until when a right-click menu waits for that read before it shows.
+    shell_hold: Option<Instant>,
+    /// Whether the shell thread was started ahead of the first right-click.
+    shell_warmed: bool,
     /// Why the last read failed, shown in the customize dialog.
     shell_error: Option<String>,
     shell_tx: std::sync::mpsc::Sender<ShellMsg>,
@@ -2562,6 +2569,17 @@ fn poll(s: &mut App, _t: f64, tx: &mut Tx) -> bool {
     changed |= drain_volumes(s);
     changed |= drain_shell_menu(s);
     sync_shell_menu(s);
+    // A menu held back for Windows' items shows when they come or the wait
+    // runs out, whichever is first.
+    if let Some(until) = s.shell_hold {
+        let now = Instant::now();
+        if s.shell_pending.is_some() && now < until {
+            tx.wake_after(until - now);
+        } else {
+            s.shell_hold = None;
+            changed = true;
+        }
+    }
     if s.search_edit.text != s.search_query {
         let q = s.search_edit.text.clone();
         if q.trim().is_empty() {
@@ -3394,7 +3412,11 @@ fn init() -> App {
         customize_tab: MenuScope::Items,
         shell_menu: false,
         shell_built: None,
+        shell_built_wanted: None,
+        shell_built_at: None,
         shell_pending: None,
+        shell_hold: None,
+        shell_warmed: false,
         shell_error: None,
         shell_tx,
         shell_rx,
@@ -5495,36 +5517,75 @@ fn context_shell_target(s: &App) -> Option<shellmenu::Target> {
     }
 }
 
-/// Ask Windows for its menu when the open menu or the customize dialog needs a
-/// different one than the last read. Runs in `poll`; the answer comes back
-/// through `drain_shell_menu`.
+/// How long a right-click waits for the items from Windows' menu before it
+/// shows without them. Opening complete beats opening early and growing.
+const SHELL_HOLD: std::time::Duration = std::time::Duration::from_millis(400);
+/// How long a read stays good for another right-click on the same items.
+const SHELL_FRESH: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The ids from Windows' menu that are turned on.
+fn shell_ids_on(s: &App) -> Vec<String> {
+    s.menu_shown.iter().filter(|id| id.starts_with("shell|")).cloned().collect()
+}
+
+/// Whether a read made for `had` also holds everything `want` asks for.
+fn read_covers(had: &shellmenu::Wanted, want: &shellmenu::Wanted) -> bool {
+    match (had, want) {
+        (None, _) => true,
+        (Some(_), None) => false,
+        (Some(had), Some(want)) => want.iter().all(|id| had.contains(id)),
+    }
+}
+
+/// Ask Windows for its menu when the open menu or the customize dialog needs
+/// more than the last read holds. Runs in `poll`; the answer comes back through
+/// `drain_shell_menu`. The customize dialog reads everything; a right-click
+/// reads only what the turned-on items need, and holds the menu back briefly
+/// so it opens with them.
 fn sync_shell_menu(s: &mut App) {
     if !s.shell_menu {
+        s.shell_hold = None;
         return;
     }
-    let wanted = if s.customize_open {
-        Some(customize_target(s))
+    if !s.shell_warmed && any_shell_item_on(s) {
+        s.shell_warmed = true;
+        shellmenu::warm();
+    }
+    let (target, wanted) = if s.customize_open {
+        (customize_target(s), None)
     } else {
-        context_shell_target(s)
+        match context_shell_target(s) {
+            Some(target) => (target, Some(shell_ids_on(s))),
+            None => {
+                s.shell_hold = None;
+                return;
+            }
+        }
     };
-    let Some(target) = wanted else {
-        // Read again on the next right-click: what is enabled (Paste, Undo)
-        // changes between menus.
-        s.shell_built = None;
-        return;
-    };
-    if s.shell_built.as_ref().is_some_and(|built| built.target == target)
-        || s.shell_pending.as_ref() == Some(&target)
+    let fresh = s.customize_open || s.shell_built_at.is_some_and(|at| at.elapsed() < SHELL_FRESH);
+    if fresh
+        && s.shell_built.as_ref().is_some_and(|built| built.target == target)
+        && read_covers(&s.shell_built_wanted, &wanted)
     {
         return;
     }
-    s.shell_pending = Some(target.clone());
+    if s
+        .shell_pending
+        .as_ref()
+        .is_some_and(|(pending, had)| *pending == target && read_covers(had, &wanted))
+    {
+        return;
+    }
+    if !s.customize_open {
+        s.shell_hold = Some(Instant::now() + SHELL_HOLD);
+    }
+    s.shell_pending = Some((target.clone(), wanted.clone()));
     s.shell_error = None;
     let tx = s.shell_tx.clone();
     let waker = s.waker.clone();
-    let asked = target.clone();
-    shellmenu::build(target, move |answer| {
-        if tx.send(ShellMsg::Built(asked, answer)).is_ok()
+    let asked = (target.clone(), wanted.clone());
+    shellmenu::build(target, wanted, move |answer| {
+        if tx.send(ShellMsg::Built(asked.0, asked.1, answer)).is_ok()
             && let Some(wake) = waker
         {
             wake();
@@ -5532,19 +5593,29 @@ fn sync_shell_menu(s: &mut App) {
     });
 }
 
+/// Whether the open right-click menu is still held back for Windows' items.
+fn shell_held(s: &App) -> bool {
+    s.shell_pending.is_some() && s.shell_hold.is_some_and(|until| Instant::now() < until)
+}
+
 /// Take the shell thread's answers; true to redraw.
 fn drain_shell_menu(s: &mut App) -> bool {
     let mut changed = false;
     while let Ok(msg) = s.shell_rx.try_recv() {
         match msg {
-            ShellMsg::Built(target, answer) => {
+            ShellMsg::Built(target, wanted, answer) => {
                 // An answer for a menu the person has moved on from is dropped.
-                if s.shell_pending.as_ref() != Some(&target) {
+                if s.shell_pending.as_ref() != Some(&(target, wanted.clone())) {
                     continue;
                 }
                 s.shell_pending = None;
+                s.shell_hold = None;
                 match answer {
-                    Ok(built) => s.shell_built = Some(built),
+                    Ok(built) => {
+                        s.shell_built = Some(built);
+                        s.shell_built_wanted = wanted;
+                        s.shell_built_at = Some(Instant::now());
+                    }
                     Err(err) => {
                         s.shell_built = None;
                         s.shell_error = Some(err);
@@ -5663,6 +5734,9 @@ fn menu_overlay(s: &App, p: Paint) -> El {
     let Some(menu) = s.menu.clone() else {
         return el().key("menu-none");
     };
+    if matches!(menu, Menu::Context { .. }) && shell_held(s) {
+        return el().key("menu-none");
+    }
     let win = s.rect_window.get();
     let (ww, wh) = (win[2], win[3]);
     let mut rows: Vec<El> = Vec::new();
@@ -13616,7 +13690,7 @@ mod customize_tests {
             background: false,
         };
         let (tx, rx) = std::sync::mpsc::channel();
-        shellmenu::build(target.clone(), move |answer| {
+        shellmenu::build(target.clone(), None, move |answer| {
             let _ = tx.send(answer);
         });
         let built = rx
@@ -13781,8 +13855,10 @@ mod menu_custom_tests {
 
         s.menu_shown.push("shell|t:scan with bitdefender".into());
         sync_shell_menu(&mut s);
-        let target = s.shell_pending.clone().expect("an item is on, so the menu is read");
+        let (target, wanted) = s.shell_pending.clone().expect("an item is on, so the menu is read");
         assert!(target.background);
+        assert_eq!(wanted, Some(vec!["shell|t:scan with bitdefender".to_string()]), "only what is on is read");
+        assert!(shell_held(&s), "the menu waits for the items instead of growing later");
 
         // The answer is matched to what was asked; on systems without a shell
         // menu it is an error the dialog shows.

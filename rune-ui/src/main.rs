@@ -3701,23 +3701,14 @@ fn ico(p: Paint, which: Ico, size: f32, ink: Color) -> El {
             W,
             ink,
         ),
-        Ico::Refresh => {
-            let arc: Vec<[f32; 2]> = (0..=24)
-                .map(|k| {
-                    let a = (-60.0 + 330.0 * k as f32 / 24.0).to_radians();
-                    [12.0 + 7.0 * a.cos(), 12.0 + 7.0 * a.sin()]
-                })
-                .collect();
-            let tip = arc[arc.len() - 1];
-            Shape::new().stroke(arc, W, ink).fill(
-                vec![
-                    [tip[0] + 3.4, tip[1] + 0.6],
-                    [tip[0] - 1.2, tip[1] - 2.9],
-                    [tip[0] - 0.4, tip[1] + 3.0],
-                ],
-                ink,
-            )
-        }
+        // A clockwise arc open at the top right, ending in a corner arrowhead,
+        // the shape Fluent and Explorer use for refresh.
+        Ico::Refresh => Shape::new().stroke_svg(
+            "M20 12A8 8 0 1 1 12 4C14.24 4 16.38 4.89 17.99 6.43L20 8.44M20 4V8.44H15.56",
+            W,
+            LineCap::Round,
+            ink,
+        ),
         Ico::Search => closed(circle(10.5, 10.5, 6.0), ink).line(
             [15.0, 15.0],
             [20.0, 20.0],
@@ -3727,18 +3718,14 @@ fn ico(p: Paint, which: Ico, size: f32, ink: Color) -> El {
         ),
         Ico::ChevronRight => stroke(vec![[9.0, 6.0], [15.0, 12.0], [9.0, 18.0]], ink),
         Ico::ChevronDown => stroke(vec![[6.0, 9.0], [12.0, 15.0], [18.0, 9.0]], ink),
-        Ico::Pin => Shape::new().fill(
-            vec![
-                [6.0, 3.0],
-                [18.0, 3.0],
-                [16.0, 9.0],
-                [13.0, 11.0],
-                [13.0, 17.0],
-                [12.0, 21.0],
-                [11.0, 17.0],
-                [11.0, 11.0],
-                [8.0, 9.0],
-            ],
+        // Fluent UI System Icons `pin_24_filled` (MIT, Microsoft): the tilted
+        // pushpin Explorer shows on pinned Quick access folders. Filled, because
+        // the sidebar draws it at 9 to 10 px, where an outline breaks up.
+        Ico::Pin => Shape::new().fill_svg(
+            "M21.07 7.76L16.24 2.93C14.92 1.6 12.68 1.97 11.84 3.65L9.4 8.52C9.32 8.69 9.16 8.83 \
+             8.98 8.89L4.81 10.33C3.94 10.63 3.68 11.74 4.33 12.4L7.44 15.5L3 19.94L3 21H4.06L8.5 \
+             16.56L11.6 19.67C12.26 20.32 13.37 20.06 13.67 19.19L15.11 15.02C15.17 14.84 15.31 \
+             14.69 15.48 14.6L20.35 12.16C22.03 11.32 22.4 9.08 21.07 7.76Z",
             ink,
         ),
         Ico::Desktop => closed(

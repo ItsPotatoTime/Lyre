@@ -13,7 +13,7 @@ release notes rather than a second copy of them.
 
 ### Changed
 
-- **Open with is a submenu with every app and its icon.** Hovering "Open with" in the right-click menu lists the apps beside it, as Explorer does: the one in use today first, then every app the system knows for the file type, each with its own icon, and "Choose another app". On Windows the list is Windows' own (packaged apps included) and "Choose another app" opens Windows' picker; on Linux and macOS it opens Lyre's dialog, which now shows icons too.
+- **Open with is a submenu with every app and its icon.** Hovering "Open with" in the right-click menu lists the apps beside it, as Explorer does: the one in use today first, then every app the system knows for the file type, each with its own icon, and "Choose another app". On Windows the list is Windows' own (packaged apps included) and "Choose another app" opens Windows' picker; on Linux and macOS it opens Lyre's dialog, which now shows icons too. Lyre no longer keeps its own per-extension default apps on Windows: Windows' default always wins.
 - **Menus open smoothly.** Right-click and toolbar menus fade in, grow slightly out of the corner nearest the click and settle on Fluent's decelerate curve over 167 ms, and close in 83 ms. A right-click menu that waits for other apps' items now animates open too, instead of popping in, and menus have a softer two-layer shadow.
 
 ### Fixed

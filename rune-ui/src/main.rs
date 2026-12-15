@@ -1123,7 +1123,6 @@ struct App {
     /// touches the disk and, on Linux, runs `xdg-mime`, so it never runs on
     /// the UI thread.
     openwith_rx: Option<std::sync::mpsc::Receiver<(String, openwith::OpenWith)>>,
-    openwith_defaults: std::collections::BTreeMap<String, String>,
     /// The apps the "Open with" submenu lists, for the file it was asked about.
     openwith_list: Option<OpenWithList>,
     /// The right-click menu (by where it was opened) whose "Open with"
@@ -1934,9 +1933,6 @@ fn load_prefs_from(s: &mut App, id: &str) {
     if let Some(size) = prefs.get::<(u32, u32)>("window_size") {
         s.window_settled = size;
     }
-    if let Some(defaults) = prefs.get::<std::collections::BTreeMap<String, String>>("openwith_defaults") {
-        s.openwith_defaults = defaults;
-    }
 }
 
 /// Write the whole view state and collections; poll calls this once per change.
@@ -1987,14 +1983,16 @@ fn persist_to(s: &App, id: &str) {
     let _ = prefs.set("show_extensions", &s.show_extensions);
     let _ = prefs.set("col_w", &s.col_w);
     let _ = prefs.set("rail_w", &s.rail_w);
-    let _ = prefs.set("openwith_defaults", &s.openwith_defaults);
+    // Lyre-only "Open with" defaults, which older builds kept per extension on
+    // Windows, are gone: the system's own default wins.
+    let _ = prefs.remove("openwith_defaults");
 }
 
 /// A cheap fingerprint of everything persisted, so poll saves only on change.
 fn prefs_signature(s: &App) -> String {
     let custom = s.custom.clamped();
     format!(
-        "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{}|{}|{}|{}|{:?}|{}|{}|{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:?}",
+        "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{}|{}|{}|{}|{:?}|{}|{}|{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
         s.sort,
         s.sort_desc,
         s.preview,
@@ -2031,7 +2029,6 @@ fn prefs_signature(s: &App) -> String {
         custom.fx_frosted,
         custom.fx_shadows,
         custom.fx_borders,
-        s.openwith_defaults,
     )
 }
 
@@ -3524,7 +3521,6 @@ fn init() -> App {
         undo: Vec::new(),
         redo: Vec::new(),
         openwith_rx: None,
-        openwith_defaults: std::collections::BTreeMap::new(),
         openwith_list: None,
         openwith_sub: None,
         openwith_close_at: None,
@@ -6753,11 +6749,7 @@ fn openwith_overlay(s: &App, p: Paint) -> El {
             apps_h += MENU_ROW_H;
         }
         Some(data) => {
-            let default = s
-                .openwith_defaults
-                .get(&data.kind)
-                .cloned()
-                .or_else(|| data.default_app.clone());
+            let default = data.default_app.clone();
             let is_default = |id: &str| default.as_deref() == Some(id);
             let mut order: Vec<usize> = (0..data.apps.len()).collect();
             // Stable: the default, then the recommended apps, then the rest,
@@ -8012,12 +8004,8 @@ fn press_dialog_button(s: &mut App, button: DialogButton) {
             };
             let (path, selected) = (path.clone(), selected.clone());
             let via_picker = data.as_ref().is_some_and(|d| d.default_via_picker);
-            let kind = data.as_ref().map(|d| d.kind.clone()).unwrap_or_default();
             let remember = *remember;
             if let Some(id) = selected {
-                if via_picker && remember && !kind.is_empty() {
-                    s.openwith_defaults.insert(kind, id.clone());
-                }
                 s.dialog = None;
                 apply_open_with(s, &path, &id, remember && !via_picker);
             }
@@ -8391,12 +8379,7 @@ fn dialog_overlay(s: &App, p: Paint) -> El {
                             .wrap(),
                         );
                     } else {
-                        let default_id = if d.kind.is_empty() {
-                            None
-                        } else {
-                            s.openwith_defaults.get(&d.kind).cloned()
-                        }
-                        .or_else(|| d.default_app.clone());
+                        let default_id = d.default_app.clone();
                         let mut list = col()
                             .key("openwith-list")
                             .w_full()
@@ -8469,16 +8452,12 @@ fn dialog_overlay(s: &App, p: Paint) -> El {
             let via_picker = loaded.is_some_and(|d| d.default_via_picker);
             let has_apps = loaded.is_some_and(|d| !d.apps.is_empty());
 
-            // On Linux/macOS this writes the OS default; on Windows it saves
-            // an in-Lyre per-extension default since UserChoice is locked.
-            if has_apps {
-                let kind_label = loaded
-                    .and_then(|d| (!d.kind.is_empty()).then(|| d.kind.clone()));
-                let label = match (via_picker, kind_label) {
-                    (true, Some(kind)) => format!("Always use this app in Lyre for {kind} files"),
-                    (true, None) => "Always use this app in Lyre for these files".to_string(),
-                    (false, Some(kind)) => format!("Always use this application to open {kind} files"),
-                    (false, None) => "Always use this application for these files".to_string(),
+            // This writes the system's default. Where only the system's picker
+            // may (Windows), that picker is the way, so there is no box.
+            if has_apps && !via_picker {
+                let label = match loaded.filter(|d| !d.kind.is_empty()) {
+                    Some(d) => format!("Always use this application to open {} files", d.kind),
+                    None => "Always use this application for these files".to_string(),
                 };
                 panel = panel.child(
                     row()
@@ -11066,13 +11045,6 @@ fn open_path(s: &mut App, path: &str, is_dir: bool) {
         return go(s, folder);
     }
     record_recent(s, path);
-    let ext = openwith::extension_of(path);
-    if !ext.is_empty()
-        && let Some(app_id) = s.openwith_defaults.get(&ext).cloned()
-    {
-        launch_with(s, path, &app_id);
-        return;
-    }
     if let Err(err) = shell::open_default(path) {
         s.notice = err;
     }
@@ -11444,8 +11416,7 @@ fn drain_openwith(s: &mut App) -> bool {
         list.icons = openwith_icons(&data);
         list.data = Some(data.clone());
     }
-    let saved_default = s.openwith_defaults.get(&data.kind).cloned();
-    let default = saved_default.or_else(|| data.default_app.clone());
+    let default = data.default_app.clone();
     let first = data.apps.first().map(|app| app.id.clone());
     if let Some(Dialog::OpenWith { path: shown, data: slot, selected, .. }) = &mut s.dialog
         && *shown == path
@@ -14473,22 +14444,21 @@ mod view_pref_tests {
     }
 
     #[test]
-    fn openwith_default_persists_and_updates_signature() {
-        let mut s = init();
-        let before = prefs_signature(&s);
-        s.openwith_defaults.insert(".md".into(), r"Applications\Notepad.exe".into());
-        assert_ne!(prefs_signature(&s), before);
+    fn old_open_with_defaults_are_dropped_on_save() {
         let id = format!("lyre-openwith-test-{}", std::process::id());
+        let mut old = rune::prefs::Prefs::open(&id);
+        let mut defaults = std::collections::BTreeMap::new();
+        defaults.insert(".md".to_string(), r"Applications\Notepad.exe".to_string());
+        old.set("openwith_defaults", &defaults).unwrap();
+        let mut s = init();
+        load_prefs_from(&mut s, &id);
         persist_to(&s, &id);
-        let mut reloaded = init();
-        load_prefs_from(&mut reloaded, &id);
-        assert_eq!(
-            reloaded.openwith_defaults.get(".md").map(String::as_str),
-            Some(r"Applications\Notepad.exe")
-        );
-        if let Some(p) = rune::prefs::Prefs::open(&id).path() {
+        let saved = rune::prefs::Prefs::open(&id);
+        let left = saved.contains("openwith_defaults");
+        if let Some(p) = saved.path() {
             let _ = std::fs::remove_dir_all(p.parent().unwrap_or(p));
         }
+        assert!(!left, "the system's own default wins, so Lyre keeps none of its own");
     }
 }
 

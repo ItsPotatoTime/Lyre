@@ -207,16 +207,6 @@ mod win {
         }
     }
 
-    fn key_exists(subkey: &str) -> bool {
-        let path = wide(subkey);
-        let mut key: usize = 0;
-        if unsafe { RegOpenKeyExW(HKEY_CLASSES_ROOT, path.as_ptr(), 0, KEY_READ, &mut key) } != 0 {
-            return false;
-        }
-        unsafe { RegCloseKey(key) };
-        true
-    }
-
     fn subkeys(subkey: &str) -> Vec<String> {
         let path = wide(subkey);
         let mut key: usize = 0;
@@ -299,10 +289,6 @@ mod win {
         subkeys(key)
     }
 
-    pub fn reg_key_exists(key: &str) -> bool {
-        key_exists(key)
-    }
-
     /// A DWORD under `HKEY_CURRENT_USER`, which is where the per-user
     /// appearance choice lives.
     pub fn reg_dword(key: &str, name: Option<&str>) -> Option<u32> {
@@ -330,32 +316,6 @@ mod win {
         };
         unsafe { RegCloseKey(handle) };
         (read == 0 && kind == REG_DWORD).then_some(value)
-    }
-
-    /// Whether `key` defines a value at all. `SupportedTypes` records a type by
-    /// the value's *name* and leaves its data empty, so reading it back yields
-    /// nothing; only its presence answers.
-    pub fn reg_has_value(key: &str, name: &str) -> bool {
-        let path = wide(key);
-        let mut handle: usize = 0;
-        if unsafe { RegOpenKeyExW(HKEY_CLASSES_ROOT, path.as_ptr(), 0, KEY_READ, &mut handle) } != 0 {
-            return false;
-        }
-        let name_wide = wide(name);
-        let mut kind = 0u32;
-        let mut len = 0u32;
-        let status = unsafe {
-            RegQueryValueExW(
-                handle,
-                name_wide.as_ptr(),
-                std::ptr::null_mut(),
-                &mut kind,
-                std::ptr::null_mut(),
-                &mut len,
-            )
-        };
-        unsafe { RegCloseKey(handle) };
-        status == 0
     }
 
     pub fn open_default(path: &str) -> Result<(), String> {
@@ -401,7 +361,7 @@ mod win {
 
 #[cfg(target_os = "windows")]
 pub use win::{
-    open_as, open_default, open_with_picker, reg_dword, reg_has_value, reg_key_exists, reg_string,
+    open_as, open_default, open_with_picker, reg_dword, reg_string,
     reg_subkeys, reg_user_string,
 };
 

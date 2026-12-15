@@ -247,8 +247,9 @@ Platform differences are real and are described in
   starts Explorer for that key by full path. Linux and macOS have no such key.
 - Being other apps' Open and Save dialog exists on Windows only. Linux apps ask
   the desktop portal for their file chooser, which Lyre does not provide yet.
-- Open with hands off to the system picker on Windows, and reads `.desktop`
-  entries on Linux, where the default is set through `xdg-mime`.
+- Open with lists Windows' own handlers with their icons and hands "Choose
+  another app" to the system picker on Windows; on Linux it reads `.desktop`
+  entries and sets the default through `xdg-mime`.
 - The items other programs add to the system's context menu (Bitdefender's
   scan, 7-Zip, Windows 11 app commands) are a Windows feature. Lyre reads them
   from Windows' own menu once "Show items from Windows and other apps" is ticked

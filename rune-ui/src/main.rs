@@ -523,6 +523,14 @@ enum Fixture {
     ThisPc,
 }
 
+/// The "Open with" submenu's apps for one file. `data` is None while the
+/// worker is still asking; `icons` follows `data.apps`, one per app.
+struct OpenWithList {
+    path: String,
+    data: Option<openwith::OpenWith>,
+    icons: Vec<Option<Pixels>>,
+}
+
 /// The file operation running in the background, as the status bar shows it.
 #[derive(Clone)]
 struct Transfer {
@@ -1111,10 +1119,22 @@ struct App {
     /// What Ctrl+Z takes back, newest last, and what Ctrl+Y does again.
     undo: Vec<Undo>,
     redo: Vec<Undo>,
-    /// The "Open with" worker's answer: listing applications touches the disk
-    /// and, on Linux, runs `xdg-mime`, so it never runs on the UI thread.
-    openwith_rx: Option<std::sync::mpsc::Receiver<openwith::OpenWith>>,
+    /// The "Open with" worker's answer for a path: listing applications
+    /// touches the disk and, on Linux, runs `xdg-mime`, so it never runs on
+    /// the UI thread.
+    openwith_rx: Option<std::sync::mpsc::Receiver<(String, openwith::OpenWith)>>,
     openwith_defaults: std::collections::BTreeMap<String, String>,
+    /// The apps the "Open with" submenu lists, for the file it was asked about.
+    openwith_list: Option<OpenWithList>,
+    /// The right-click menu (by where it was opened) whose "Open with"
+    /// submenu is showing.
+    openwith_sub: Option<(f32, f32)>,
+    /// When the submenu closes because the pointer moved to another row. The
+    /// delay lets a diagonal path to the submenu cross other rows.
+    openwith_close_at: Option<Instant>,
+    /// Where the "Open with" row sits, written while the menu is drawn: the
+    /// menu's left edge and width, and the row's top.
+    openwith_anchor: std::cell::Cell<Option<[f32; 3]>>,
     /// Live search: results stream from a worker into these, replacing the list.
     searching: bool,
     search_hits: Vec<search::Hit>,
@@ -2540,6 +2560,23 @@ fn poll(s: &mut App, _t: f64, tx: &mut Tx) -> bool {
     if s.openwith_rx.is_some() {
         tx.wake_after(std::time::Duration::from_millis(16));
     }
+    // The submenu belongs to the menu it opened from, and closes a moment
+    // after the pointer settles on another row.
+    if s.openwith_sub.is_some() && s.menu.is_none() {
+        s.openwith_sub = None;
+        s.openwith_close_at = None;
+        changed = true;
+    }
+    if let Some(at) = s.openwith_close_at {
+        let now = Instant::now();
+        if now >= at {
+            s.openwith_sub = None;
+            s.openwith_close_at = None;
+            changed = true;
+        } else {
+            tx.wake_after(at - now);
+        }
+    }
     // The keyboard-navigation flash fades after a moment; keep frames coming
     // until it clears so the redraw lands.
     if let Some(at) = s.reveal_at {
@@ -3488,6 +3525,10 @@ fn init() -> App {
         redo: Vec::new(),
         openwith_rx: None,
         openwith_defaults: std::collections::BTreeMap::new(),
+        openwith_list: None,
+        openwith_sub: None,
+        openwith_close_at: None,
+        openwith_anchor: std::cell::Cell::new(None),
         searching: false,
         search_hits: Vec::new(),
         search_matched: 0,
@@ -3626,6 +3667,8 @@ enum Ico {
     Check,
     Open,
     Eject,
+    /// An application window: "Open with", and an app with no icon of its own.
+    App,
 }
 
 fn ico(p: Paint, which: Ico, size: f32, ink: Color) -> El {
@@ -3950,6 +3993,13 @@ fn ico(p: Paint, which: Ico, size: f32, ink: Color) -> El {
         Ico::Eject => Shape::new()
             .fill(vec![[12.0, 4.5], [19.5, 15.0], [4.5, 15.0]], ink)
             .line([6.0, 19.0], [18.0, 19.0], W, LineCap::Round, ink),
+        Ico::App => closed(
+            vec![[3.5, 5.0], [20.5, 5.0], [20.5, 19.0], [3.5, 19.0]],
+            ink,
+        )
+        .line([3.5, 9.0], [20.5, 9.0], W, LineCap::Round, ink)
+        .fill(circle(6.0, 7.0, 0.8), ink)
+        .fill(circle(8.6, 7.0, 0.8), ink),
     };
     let _ = p;
     canvas(sh.view_box(24.0, 24.0)).size(size, size)
@@ -4694,6 +4744,7 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
         .child(scroll_thumb(s, p))
         .child(drag_overlay(s, p))
         .child(menu_overlay(s, p))
+        .child(openwith_overlay(s, p))
         .child(custom_colors_overlay(s, p))
         .child(customize_dialog(s, p))
         .child(dialog_overlay(s, p))
@@ -5442,9 +5493,33 @@ fn menu_item(p: Paint, label: &str, leading: Option<Ico>, hint: Option<&str>, di
         r = r.child(text(h).font(CAPTION).color(p.tertiary));
     }
     if !disabled {
-        r = r.hover(p.hover).press(p.press);
+        // Settling on another row closes an open submenu, after a moment.
+        r = r.hover(p.hover).press(p.press).on_hover(leave_openwith_row);
     }
     r
+}
+
+/// One app of the "Open with" submenu: its own icon (Lyre's app mark when it
+/// has none), its name, and "Default" beside the one the system uses today.
+fn menu_app_item(p: Paint, label: &str, icon: Option<&Pixels>, is_default: bool) -> El {
+    let mark = match icon {
+        Some(pixels) => el().size(16.0, 16.0).pixels(pixels),
+        None => ico(p, Ico::App, 15.0, p.secondary),
+    };
+    let mut r = row()
+        .w_full()
+        .h(MENU_ROW_H)
+        .px(8.0)
+        .gap(8.0)
+        .radius(4.0)
+        .fill(Color::TRANSPARENT)
+        .items_center()
+        .child(el().w(18.0).center().child(mark))
+        .child(text(label).font(UI_TEXT).color(p.text).grow(1.0).min_w(0.0).truncate());
+    if is_default {
+        r = r.child(text("Default").font(CAPTION).color(p.tertiary));
+    }
+    r.hover(p.hover).press(p.press)
 }
 
 fn menu_sep(p: Paint) -> El {
@@ -5758,6 +5833,7 @@ fn open_drop(s: &mut App, kind: DropMenu, r: [f32; 4]) {
 /// The open menu as a window-level overlay: a full-window scrim that closes it
 /// on any outside press, and the panel itself, clamped to the window edges.
 fn menu_overlay(s: &App, p: Paint) -> El {
+    s.openwith_anchor.set(None);
     let Some(menu) = s.menu.clone() else {
         return el().key("menu-none");
     };
@@ -5768,6 +5844,8 @@ fn menu_overlay(s: &App, p: Paint) -> El {
     let (ww, wh) = (win[2], win[3]);
     let mut rows: Vec<El> = Vec::new();
     let mut h = 8.0;
+    // The "Open with" row's top inside the rows, when the menu has one.
+    let mut openwith_row: Option<f32> = None;
     let (ax, ay) = match &menu {
         Menu::Drop { x, y, .. } | Menu::Context { x, y, .. } => (*x, *y),
     };
@@ -6201,14 +6279,19 @@ fn menu_overlay(s: &App, p: Paint) -> El {
                             h += MENU_ROW_H;
                         }
                     } else if menu_visible(s, "open-with") {
-                        let open = path.clone();
-                        let label = entry.map(|e| e.name.clone()).unwrap_or_default();
-                        rows.push(
-                            menu_item(p, "Open with…", None, None, false).on_press(move |s: &mut App| {
-                                start_open_with(s, open.clone(), label.clone());
-                                s.menu = None;
-                            }),
-                        );
+                        // A cascade, as Explorer's: hovering the row lists the
+                        // apps beside the menu (see `openwith_overlay`).
+                        let menu_at = (ax, ay);
+                        let (hover_path, press_path) = (path.clone(), path.clone());
+                        let mut row = menu_item(p, "Open with", Some(Ico::App), None, false)
+                            .child(ico(p, Ico::ChevronRight, 12.0, p.secondary))
+                            .on_hover(move |s: &mut App| open_openwith_sub(s, menu_at, &hover_path))
+                            .on_press(move |s: &mut App| open_openwith_sub(s, menu_at, &press_path));
+                        if s.openwith_sub == Some(menu_at) {
+                            row = row.fill(p.hover);
+                        }
+                        rows.push(row);
+                        openwith_row = Some(h - 8.0);
                         h += MENU_ROW_H;
                     }
                     if s.searching
@@ -6607,6 +6690,8 @@ fn menu_overlay(s: &App, p: Paint) -> El {
     };
     let x = ax.clamp(8.0, (ww - mw - 8.0).max(8.0));
     let y = ay.clamp(8.0, (wh - h - 8.0).max(8.0));
+    // The panel's padding sits above the first row.
+    s.openwith_anchor.set(openwith_row.map(|top| [x, mw, y + 4.0 + top]));
     // The menu opens out of the point it was asked for: a short fade, a
     // slight grow from that corner and a few points of travel toward it, on
     // the decelerate curve. Keyed by that point, so a second right-click
@@ -6638,6 +6723,131 @@ fn menu_overlay(s: &App, p: Paint) -> El {
         p,
     );
     panel.on_press(|_s: &mut App| {}).children(rows)
+}
+
+/// The "Open with" submenu: beside the right-click menu's row, the apps that
+/// open the file (the one in use today first, then the rest the system
+/// recommends, then the others it knows), and "Choose another app".
+fn openwith_overlay(s: &App, p: Paint) -> El {
+    let none = || el().key("openwith-none");
+    let Some(menu_at) = s.openwith_sub else { return none() };
+    let Some(Menu::Context { scope: CtxScope::Item, x, y, .. }) = s.menu.as_ref() else {
+        return none();
+    };
+    if (*x, *y) != menu_at || shell_held(s) {
+        return none();
+    }
+    let (Some([menu_x, menu_w, row_y]), Some(list)) = (s.openwith_anchor.get(), s.openwith_list.as_ref()) else {
+        return none();
+    };
+    let win = s.rect_window.get();
+    let (ww, wh) = (win[2], win[3]);
+
+    let mut apps: Vec<El> = Vec::new();
+    let mut apps_h = 0.0;
+    let mut tail: Vec<El> = Vec::new();
+    let mut tail_h = 0.0;
+    match &list.data {
+        None => {
+            apps.push(menu_item(p, "Looking for apps…", None, None, true));
+            apps_h += MENU_ROW_H;
+        }
+        Some(data) => {
+            let default = s
+                .openwith_defaults
+                .get(&data.kind)
+                .cloned()
+                .or_else(|| data.default_app.clone());
+            let is_default = |id: &str| default.as_deref() == Some(id);
+            let mut order: Vec<usize> = (0..data.apps.len()).collect();
+            // Stable: the default, then the recommended apps, then the rest,
+            // each group in the order the system gave.
+            order.sort_by_key(|&i| (!is_default(&data.apps[i].id), !data.apps[i].recommended));
+            let mut was_recommended = true;
+            for i in order {
+                let app = &data.apps[i];
+                if was_recommended && !app.recommended && !apps.is_empty() {
+                    apps.push(menu_sep(p));
+                    apps_h += 9.0;
+                }
+                was_recommended = app.recommended;
+                let (path, id) = (list.path.clone(), app.id.clone());
+                apps.push(
+                    menu_app_item(p, &app.name, list.icons.get(i).and_then(Option::as_ref), is_default(&app.id))
+                        .on_press(move |s: &mut App| {
+                            s.menu = None;
+                            record_recent(s, &path);
+                            launch_with(s, &path, &id);
+                        }),
+                );
+                apps_h += MENU_ROW_H;
+            }
+            if !apps.is_empty() {
+                tail.push(menu_sep(p));
+                tail_h += 9.0;
+            }
+        }
+    }
+    let path = list.path.clone();
+    let name = Path::new(&path)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    // Its own hover handler: the submenu's last row must not close itself.
+    tail.push(
+        menu_item(p, "Choose another app", Some(Ico::Grid), None, false)
+            .on_hover(|s: &mut App| s.openwith_close_at = None)
+            .on_press(move |s: &mut App| choose_another_app(s, path.clone(), name.clone())),
+    );
+    tail_h += MENU_ROW_H;
+
+    // A long list scrolls inside a submenu that fits the window.
+    let room = (wh - 16.0 - 8.0 - tail_h).max(MENU_ROW_H * 3.0);
+    let list_h = apps_h.min(room);
+    let h = 8.0 + list_h + tail_h;
+    let mw = MENU_W;
+    let right = menu_x + menu_w - 4.0;
+    let sx = if right + mw <= ww - 8.0 { right } else { (menu_x - mw + 4.0).max(8.0) };
+    // The first app lines up with the row it came from.
+    let sy = (row_y - 4.0).clamp(8.0, (wh - h - 8.0).max(8.0));
+    let from_left = sx < menu_x;
+    let mut body = col()
+        .key("openwith-apps")
+        .w_full()
+        .h(list_h)
+        .children(apps);
+    if apps_h > list_h {
+        body = body.scroll(ScrollSpec { stick_bottom: false });
+    }
+    let panel = style_panel(
+        col()
+            .key(format!("openwith-panel@{}x{}", menu_at.0.round(), menu_at.1.round()))
+            .absolute(sx, sy)
+            .w(mw)
+            .py(4.0)
+            .px(4.0)
+            .origin(if from_left { 1.0 } else { 0.0 }, 0.0)
+            .transition(
+                Transition::offset(if from_left { 6.0 } else { -6.0 }, 0.0)
+                    .combined(Transition::opacity()),
+            )
+            .transition_motion(
+                Curve::tween(MENU_ENTER, DECELERATE),
+                Curve::tween(MENU_EXIT, Easing::EASE_IN),
+            ),
+        s,
+        p,
+    );
+    // Reaching the submenu keeps it open; a press on its padding does nothing.
+    panel
+        .on_hover_change(|s: &mut App, inside: bool, _tx: &mut Tx| {
+            if inside {
+                s.openwith_close_at = None;
+            }
+        })
+        .on_press(|_s: &mut App| {})
+        .child(body)
+        .children(tail)
 }
 
 /// Open the customize dialog on a menu. `item` is the file or folder it was
@@ -8193,7 +8403,17 @@ fn dialog_overlay(s: &App, p: Paint) -> El {
                             .gap(4.0)
                             .max_h(280.0)
                             .scroll(ScrollSpec { stick_bottom: false });
-                        for app in &d.apps {
+                        let icons = s
+                            .openwith_list
+                            .as_ref()
+                            .filter(|list| list.path == *file_path)
+                            .map(|list| list.icons.as_slice())
+                            .unwrap_or(&[]);
+                        for (index, app) in d.apps.iter().enumerate() {
+                            let icon = match icons.get(index).and_then(Option::as_ref) {
+                                Some(pixels) => el().size(20.0, 20.0).pixels(pixels),
+                                None => ico(p, Ico::App, 18.0, p.secondary),
+                            };
                             let id = app.id.clone();
                             let dbl_id = app.id.clone();
                             let dbl_path = file_path.clone();
@@ -8211,6 +8431,7 @@ fn dialog_overlay(s: &App, p: Paint) -> El {
                                 .hover(p.hover)
                                 .press(p.press)
                                 .child(radio_dot(p, is_selected))
+                                .child(el().w(20.0).center().child(icon))
                                 .child(
                                     text(app.name.as_str())
                                         .font(UI_TEXT)
@@ -10847,11 +11068,9 @@ fn open_path(s: &mut App, path: &str, is_dir: bool) {
     record_recent(s, path);
     let ext = openwith::extension_of(path);
     if !ext.is_empty()
-        && let Some(app_id) = s.openwith_defaults.get(&ext)
+        && let Some(app_id) = s.openwith_defaults.get(&ext).cloned()
     {
-        if let Err(err) = openwith::open_with_app(path, app_id) {
-            s.notice = err;
-        }
+        launch_with(s, path, &app_id);
         return;
     }
     if let Err(err) = shell::open_default(path) {
@@ -11138,8 +11357,6 @@ fn open_recent(s: &mut App, i: usize) {
 /// Show the dialog that asks which application opens this file. The platform's
 /// answer is collected on a worker thread: on Linux that runs `xdg-mime` twice.
 fn start_open_with(s: &mut App, path: String, name: String) {
-    let (tx, rx) = std::sync::mpsc::channel();
-    s.openwith_rx = Some(rx);
     open_dialog(s, Dialog::OpenWith {
         path: path.clone(),
         name,
@@ -11147,12 +11364,69 @@ fn start_open_with(s: &mut App, path: String, name: String) {
         selected: None,
         remember: false,
     });
+    // The list keeps the icons the dialog draws.
+    s.openwith_list = Some(OpenWithList { path: path.clone(), data: None, icons: Vec::new() });
+    ask_open_with(s, path);
+}
+
+/// Ask the worker which apps open `path`. The answer lands in the dialog
+/// and the submenu, whichever is showing that file.
+fn ask_open_with(s: &mut App, path: String) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    s.openwith_rx = Some(rx);
+    let waker = s.waker.clone();
     std::thread::spawn(move || {
-        let _ = tx.send(openwith::open_with(&path));
+        let answer = openwith::open_with(&path);
+        if tx.send((path, answer)).is_ok()
+            && let Some(wake) = waker
+        {
+            wake();
+        }
     });
 }
 
-/// Drain the "Open with" worker's answer into the open dialog; true to redraw.
+/// Show the "Open with" submenu of the right-click menu opened at `menu`,
+/// asking for its apps unless they are already here or on their way.
+fn open_openwith_sub(s: &mut App, menu: (f32, f32), path: &str) {
+    s.openwith_close_at = None;
+    s.openwith_sub = Some(menu);
+    if s.openwith_list.as_ref().is_some_and(|list| list.path == path) {
+        return;
+    }
+    s.openwith_list = Some(OpenWithList { path: path.to_string(), data: None, icons: Vec::new() });
+    ask_open_with(s, path.to_string());
+}
+
+/// The pointer moved onto another row of the menu: close the submenu after a
+/// short wait, which reaching the submenu cancels.
+fn leave_openwith_row(s: &mut App) {
+    if s.openwith_sub.is_some() && s.openwith_close_at.is_none() {
+        s.openwith_close_at = Some(Instant::now() + std::time::Duration::from_millis(OPENWITH_CLOSE_MS));
+    }
+}
+
+/// How long the submenu waits after the pointer leaves for another row.
+const OPENWITH_CLOSE_MS: u64 = 300;
+
+/// The pictures for a list of apps, ready to draw: pixels already read are
+/// handed over, an image file goes to the shared decoder.
+fn openwith_icons(data: &openwith::OpenWith) -> Vec<Option<Pixels>> {
+    data.apps
+        .iter()
+        .map(|app| match &app.icon {
+            Some(openwith::AppIcon::Rgba { width, height, rgba }) => {
+                let px = Pixels::new();
+                px.set(*width, *height, rgba.clone());
+                Some(px)
+            }
+            Some(openwith::AppIcon::File(file)) => Some(image_cache().file(file, 16.0, 2.0).pixels().clone()),
+            None => None,
+        })
+        .collect()
+}
+
+/// Drain the "Open with" worker's answer into the dialog or the submenu; true
+/// to redraw.
 fn drain_openwith(s: &mut App) -> bool {
     let Some(rx) = s.openwith_rx.take() else {
         return false;
@@ -11161,20 +11435,56 @@ fn drain_openwith(s: &mut App) -> bool {
     while let Ok(data) = rx.try_recv() {
         answer = Some(data);
     }
-    let Some(data) = answer else {
+    let Some((path, data)) = answer else {
         // Still being listed; keep the receiver for the next frame.
         s.openwith_rx = Some(rx);
         return false;
     };
+    if let Some(list) = s.openwith_list.as_mut().filter(|list| list.path == path) {
+        list.icons = openwith_icons(&data);
+        list.data = Some(data.clone());
+    }
     let saved_default = s.openwith_defaults.get(&data.kind).cloned();
     let default = saved_default.or_else(|| data.default_app.clone());
     let first = data.apps.first().map(|app| app.id.clone());
-    if let Some(Dialog::OpenWith { data: slot, selected, .. }) = &mut s.dialog {
+    if let Some(Dialog::OpenWith { path: shown, data: slot, selected, .. }) = &mut s.dialog
+        && *shown == path
+    {
         *slot = Some(data);
         // The platform's current default is offered first, as Explorer does.
         *selected = default.or(first);
     }
     true
+}
+
+/// Start one app with the file on a worker: on Windows the handler is found
+/// and invoked in an apartment of its own, which can take a moment, and a
+/// failure comes back as a notice.
+fn launch_with(s: &mut App, path: &str, app_id: &str) {
+    let (path, app_id) = (path.to_string(), app_id.to_string());
+    let tx = s.shell_tx.clone();
+    let waker = s.waker.clone();
+    std::thread::spawn(move || {
+        if tx.send(ShellMsg::Ran(openwith::open_with_app(&path, &app_id))).is_ok()
+            && let Some(wake) = waker
+        {
+            wake();
+        }
+    });
+}
+
+/// "Choose another app": Windows' own picker, which can browse for any
+/// program and make it the default, as Explorer's does. Elsewhere Lyre's
+/// dialog lists the apps and can set the default itself.
+fn choose_another_app(s: &mut App, path: String, name: String) {
+    s.menu = None;
+    if cfg!(target_os = "windows") {
+        if let Err(e) = shell::open_with_picker(&path) {
+            s.notice = e;
+        }
+    } else {
+        start_open_with(s, path, name);
+    }
 }
 
 /// Open the file in one chosen application, optionally making it the default
@@ -11188,9 +11498,7 @@ fn apply_open_with(s: &mut App, path: &str, app_id: &str, remember: bool) {
             s.notice = "Default application set".into();
         }
     }
-    if let Err(err) = openwith::open_with_app(path, app_id) {
-        s.notice = err;
-    }
+    launch_with(s, path, app_id);
 }
 
 /// Global shortcuts. Returns true when the key was handled. Editing keys are
@@ -13495,6 +13803,11 @@ fn main() {
                     .default_app
                     .clone()
                     .or_else(|| data.apps.first().map(|app| app.id.clone()));
+                s.openwith_list = Some(OpenWithList {
+                    path: path.clone(),
+                    icons: openwith_icons(&data),
+                    data: Some(data.clone()),
+                });
                 open_dialog(s, Dialog::OpenWith {
                     path,
                     name,
@@ -13502,6 +13815,30 @@ fn main() {
                     selected,
                     remember: true,
                 });
+            }),
+            // A real folder's first file with an extension, its right-click
+            // menu open and the "Open with" submenu showing beside it.
+            ("openwithmenu", |s| {
+                s.view = View::Files;
+                s.mode = Mode::Details;
+                let Some(index) = s
+                    .entries
+                    .iter()
+                    .position(|e| !e.is_dir && Path::new(&e.path).extension().is_some())
+                else {
+                    return;
+                };
+                let path = s.entries[index].path.clone();
+                let data = openwith::open_with(&path);
+                s.openwith_list = Some(OpenWithList {
+                    path,
+                    icons: openwith_icons(&data),
+                    data: Some(data),
+                });
+                // Windows' own items would hold the menu back for their read.
+                s.shell_menu = false;
+                s.menu = Some(Menu::Context { scope: CtxScope::Item, target: index, x: 300.0, y: 120.0 });
+                s.openwith_sub = Some((300.0, 120.0));
             }),
             ("marquee", |s| {
                 load(s, Fixture::Downloads);

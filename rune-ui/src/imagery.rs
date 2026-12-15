@@ -19,6 +19,14 @@ pub fn icon_rgba(path: &str, _is_dir: bool, px: u32) -> Option<(u32, u32, Vec<u8
     rune::image::app_icon_rgba(Path::new(path), px.max(1)).ok()
 }
 
+/// One icon out of a program, DLL or icon file at about `px` pixels, as an
+/// association names it (`file,index`). A negative index is a resource id, as
+/// in the registry's icon locations.
+#[cfg(target_os = "windows")]
+pub fn resource_icon(file: &str, index: i32, px: u32) -> Option<(u32, u32, Vec<u8>)> {
+    win::resource_icon(file, index, px)
+}
+
 /// Prepare a worker thread for shell icon calls. Windows shell functions need
 /// COM on the calling thread; the UI thread gets it from the window system, a
 /// bare worker does not.
@@ -131,6 +139,17 @@ mod win {
             flags: u32,
         ) -> usize;
     }
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn SHDefExtractIconW(
+            file: *const u16,
+            index: i32,
+            flags: u32,
+            large: *mut *mut c_void,
+            small: *mut *mut c_void,
+            size: u32,
+        ) -> i32;
+    }
     #[link(name = "user32")]
     unsafe extern "system" {
         fn GetIconInfo(icon: *mut c_void, info: *mut IconInfo) -> i32;
@@ -178,6 +197,29 @@ mod win {
             attributes,
             SHGFI_ICON | SHGFI_LARGEICON | SHGFI_USEFILEATTRIBUTES,
         )
+    }
+
+    pub fn resource_icon(file: &str, index: i32, px: u32) -> Option<(u32, u32, Vec<u8>)> {
+        let wide_file = wide(file);
+        let side = px.clamp(16, 256);
+        let mut icon: *mut c_void = std::ptr::null_mut();
+        // The size word asks for the large icon at `side` and no small one.
+        let hr = unsafe {
+            SHDefExtractIconW(
+                wide_file.as_ptr(),
+                index,
+                0,
+                &mut icon,
+                std::ptr::null_mut(),
+                side,
+            )
+        };
+        if hr != 0 || icon.is_null() {
+            return None;
+        }
+        let picture = unsafe { hicon_rgba(icon) };
+        unsafe { DestroyIcon(icon) };
+        picture
     }
 
     /// One `SHGetFileInfoW` call, as RGBA.

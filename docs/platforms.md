@@ -185,6 +185,12 @@ asking program and offers no replacement.
 
 ## Open with
 
+"Open with" is a submenu of the right-click menu, as in Explorer: hovering the
+row lists the apps beside the menu, each with its own icon, the one in use today
+first and marked "Default", then "Choose another app". The list is read on a
+worker thread the first time the row is hovered, so the menu itself never waits
+for it. A long list scrolls inside a submenu that fits the window.
+
 **Linux** is open. The MIME type comes from `xdg-mime`, the candidates come from
 the `.desktop` entries the desktop itself reads, opening goes through
 `gio launch`, and the default is a single file rewritten by `xdg-mime`.
@@ -194,18 +200,23 @@ Everything can be listed and changed from inside the window.
 system resolves for the file's extension, the candidates and the current default
 are role handlers for that UTI, and both are readable and settable through its C
 API, so the window lists the bundles and "Always use this application" is
-honoured. An application launches by bundle id through `open -b`.
+honoured. An application launches by bundle id through `open -b`. On both,
+"Choose another app" opens Lyre's dialog, which can also set the default, and
+icons come from the `.desktop` entry's `Icon=` or the `.app` bundle.
 
-**Windows** lists its applications from the registry; only the default is out of
-reach. A candidate is a ProgID named under the extension's `OpenWithProgids`,
-listed in `SystemFileAssociations\.ext\OpenWithList`, or accepted by an
-`Applications\<exe>\SupportedTypes` entry. The name shown is the executable's own
-`FileDescription`, which is the string the shell itself uses, so the list reads
-"Firefox" rather than "firefox". The *default* is a `UserChoice` key carrying a
-hash Windows validates, so writing it is tampering that the OS reverts: changing
-it goes through `SHOpenWithDialog`, which is what Explorer itself calls for
-"Choose another app", and the window offers exactly that. Picking a row still
-opens the file once, in that application, without touching the association.
+**Windows** is asked for its list the way Explorer's own submenu asks:
+`SHAssocEnumHandlers`, first for the recommended apps, then for every app that
+registered for the type, packaged apps included. Reading the registry keys by
+hand (`OpenWithProgids`, `OpenWithList`, `SupportedTypes`) found only part of
+that list. A handler's icon comes from its icon location: a program's or DLL's
+icon resource, or a packaged app's logo file resolved with
+`SHLoadIndirectString`. Picking a row finds the handler again on a worker thread
+and calls its own `IAssocHandler::Invoke` with the file's shell data object, as
+Explorer does; it opens the file once without touching the association. The
+*default* is a `UserChoice` key carrying a hash Windows validates, so writing it
+is tampering that the OS reverts: "Choose another app" goes to
+`SHOpenWithDialog`, Explorer's own picker, which can browse for any program and
+make it the default. This follows rustyfiles' `openwith` module (MIT).
 
 ## Context menu items from other programs
 

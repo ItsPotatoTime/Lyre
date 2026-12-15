@@ -14,25 +14,47 @@
 //! readable and settable through its C API. Applications launch by bundle id.
 //!
 //! **Windows** is closed only where the *default* is concerned. The candidate
-//! list is readable: a classic application registers a ProgID under the
-//! extension's `OpenWithProgids`, appears in `SystemFileAssociations\.ext\
-//! OpenWithList`, or lists the types it accepts under `Applications\<exe>\
-//! SupportedTypes`. The default, though, is a `UserChoice` key carrying a hash
-//! the system validates, so writing it is tampering the OS reverts; only its own
-//! picker may change it. That is what [`OpenWith::default_via_picker`] reports.
+//! list is the shell's own (`SHAssocEnumHandlers`, the call behind Explorer's
+//! "Open with" submenu), recommended apps first, packaged apps included. The
+//! default, though, is a `UserChoice` key carrying a hash the system validates,
+//! so writing it is tampering the OS reverts; only its own picker may change
+//! it. That is what [`OpenWith::default_via_picker`] reports.
 //!
-//! Nothing here loads a third-party DLL or COM object: every answer comes from
-//! the registry, from files, or from a system framework.
+//! Every app comes with its icon, read on the same worker as the list.
 
 use std::path::Path;
 
 /// One application that says it can open this kind of file.
 #[derive(Clone, Debug)]
 pub struct AppEntry {
-    /// Identity used to launch it: a Windows ProgID, a Linux `.desktop` file
-    /// name, or a macOS bundle identifier.
+    /// Identity used to launch it: the program path or packaged app id the
+    /// Windows shell names its handler by, a Linux `.desktop` file name, or a
+    /// macOS bundle identifier.
     pub id: String,
     pub name: String,
+    /// The app's own picture, when the platform has one.
+    pub icon: Option<AppIcon>,
+    /// Whether the platform recommends it for this type. Windows also offers
+    /// programs that merely registered for "Open with"; they come after.
+    pub recommended: bool,
+}
+
+/// An app's picture: pixels already read, or an image file still to decode.
+#[derive(Clone, Debug)]
+pub enum AppIcon {
+    /// Straight-alpha sRGB RGBA8.
+    Rgba { width: u32, height: u32, rgba: Vec<u8> },
+    /// Windows' packaged apps name a logo file instead of an icon resource.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    File(std::path::PathBuf),
+}
+
+/// Pixels for an app's platform icon (a `.desktop` entry's `Icon=`, or an
+/// `.app` bundle's), read on the worker at menu size.
+#[cfg(unix)]
+fn platform_icon(path: &Path) -> Option<AppIcon> {
+    let (width, height, rgba) = rune::image::app_icon_rgba(path, 32).ok()?;
+    Some(AppIcon::Rgba { width, height, rgba })
 }
 
 /// The answer for one file: what kind it is, what opens it today, and what else
@@ -73,20 +95,6 @@ pub fn extension_of(path: &str) -> String {
         .unwrap_or_default()
 }
 
-/// The program a command line starts with, unquoted. Used for the program
-/// of a Windows `shell\open\command`.
-#[cfg(any(test, target_os = "windows"))]
-#[cfg_attr(test, allow(dead_code))]
-fn program_of(command: &str) -> Option<&str> {
-    let rest = command.trim_start();
-    let program = if let Some(quoted) = rest.strip_prefix('"') {
-        quoted.split('"').next()?
-    } else {
-        rest.split_whitespace().next()?
-    };
-    (!program.is_empty()).then_some(program)
-}
-
 // ------------------------------------------------------------- Linux ----
 //
 // The freedesktop conventions, which every desktop environment reads: the type
@@ -97,7 +105,7 @@ fn program_of(command: &str) -> Option<&str> {
 mod freedesktop {
     use super::AppEntry;
     use super::OpenWith;
-    use super::{canonical_mime, parse_aliases, parse_desktop};
+    use super::{canonical_mime, parse_aliases, parse_desktop, platform_icon};
     use std::collections::hash_map::Entry;
     use std::collections::{HashMap, HashSet};
     use std::path::PathBuf;
@@ -243,6 +251,8 @@ mod freedesktop {
             .map(|desktop| AppEntry {
                 id: desktop.id.clone(),
                 name: desktop.name.clone(),
+                icon: platform_icon(&desktop.path),
+                recommended: true,
             })
             .collect();
 
@@ -251,14 +261,12 @@ mod freedesktop {
         // contradict the checkmark this dialog draws.
         if let Some(id) = &default_id {
             if !apps.iter().any(|app| &app.id == id) {
-                let name = desktops
-                    .iter()
-                    .find(|desktop| &desktop.id == id)
-                    .map(|desktop| desktop.name.clone())
-                    .unwrap_or_else(|| id.clone());
+                let desktop = desktops.iter().find(|desktop| &desktop.id == id);
                 apps.push(AppEntry {
                     id: id.clone(),
-                    name,
+                    name: desktop.map_or_else(|| id.clone(), |desktop| desktop.name.clone()),
+                    icon: desktop.and_then(|desktop| platform_icon(&desktop.path)),
+                    recommended: true,
                 });
             }
         }
@@ -537,9 +545,8 @@ mod launch_services {
         })
     }
 
-    /// The display name of a bundle: the `.app`'s own file name, which is what
-    /// the Finder shows.
-    fn bundle_name(bundle_id: &str) -> Option<String> {
+    /// Where a bundle lives: the first `.app` LaunchServices knows for it.
+    fn bundle_path(bundle_id: &str) -> Option<String> {
         let bundle = cfstring(bundle_id)?;
         let mut error: CFTypeRef = std::ptr::null();
         // SAFETY: the id is live, and the error out-parameter may be written to.
@@ -558,10 +565,7 @@ mod launch_services {
         }
         // SAFETY: the element is a CFURL owned by the array.
         let path = Owned::new(unsafe { CFURLCopyFileSystemPath(first as CFURLRef, POSIX_PATH) })?;
-        let path = to_string(path.get() as CFStringRef)?;
-        Path::new(&path)
-            .file_stem()
-            .map(|stem| stem.to_string_lossy().into_owned())
+        to_string(path.get() as CFStringRef)
     }
 
     pub fn open_with(path: &str) -> OpenWith {
@@ -590,8 +594,14 @@ mod launch_services {
                 let Some(id) = to_string(element as CFStringRef) else {
                     continue;
                 };
-                let name = bundle_name(&id).unwrap_or_else(|| id.clone());
-                apps.push(AppEntry { id, name });
+                // The `.app`'s own file name is what the Finder shows.
+                let bundle = bundle_path(&id);
+                let name = bundle
+                    .as_deref()
+                    .and_then(|path| Path::new(path).file_stem())
+                    .map_or_else(|| id.clone(), |stem| stem.to_string_lossy().into_owned());
+                let icon = bundle.as_deref().and_then(|path| super::platform_icon(Path::new(path)));
+                apps.push(AppEntry { id, name, icon, recommended: true });
             }
         }
         apps.sort_by_cached_key(|app| app.name.to_lowercase());
@@ -652,138 +662,199 @@ mod launch_services {
 
 // ------------------------------------------------------------ Windows ----
 //
-// The list is readable from the registry; the default is not writable.
+// The list is asked of the shell itself (`SHAssocEnumHandlers`), the call
+// Explorer's own "Open with" submenu makes: it already merges the extension's
+// ProgIDs, its OpenWithList, the perceived type, `SupportedTypes` and packaged
+// apps, so reading those keys by hand only ever found a subset. A picked
+// handler is started through its own `IAssocHandler::Invoke`, as Explorer
+// starts its rows. The default is not writable (see the module note).
 
 #[cfg(target_os = "windows")]
 mod win {
-    use super::AppEntry;
-    use super::OpenWith;
     use super::extension_of;
-    use super::program_of;
+    use super::{AppEntry, AppIcon, OpenWith};
     use crate::shell;
-    use std::collections::HashSet;
-    use std::ffi::c_void;
-    use std::path::Path;
+    use windows::Win32::System::Com::{
+        COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize, IDataObject,
+    };
+    use windows::Win32::UI::Shell::{
+        ASSOC_FILTER, ASSOC_FILTER_NONE, ASSOC_FILTER_RECOMMENDED, ASSOCF_INIT_IGNOREUNKNOWN,
+        ASSOCSTR_FRIENDLYAPPNAME, AssocQueryStringW, BHID_DataObject, IAssocHandler, IShellItem,
+        SHAssocEnumHandlers, SHCreateItemFromParsingName, SHLoadIndirectString,
+    };
+    use windows::core::{HSTRING, PWSTR};
 
-    #[link(name = "version")]
-    unsafe extern "system" {
-        fn GetFileVersionInfoSizeW(file: *const u16, handle: *mut u32) -> u32;
-        fn GetFileVersionInfoW(file: *const u16, handle: u32, len: u32, data: *mut c_void) -> i32;
-        fn VerQueryValueW(
-            block: *const c_void,
-            sub: *const u16,
-            out: *mut *mut c_void,
-            len: *mut u32,
-        ) -> i32;
+    /// The pixel size icons are read at: the menu draws them at 16 points, and
+    /// this covers a 200% display without blurring.
+    const ICON_PX: u32 = 32;
+
+    /// COM for the calling thread, for as long as this lives. The shell's
+    /// association objects are apartment-threaded, so a worker initialises its
+    /// own apartment and leaves it when done.
+    struct Apartment(bool);
+
+    impl Apartment {
+        fn enter() -> Self {
+            // S_FALSE (already initialised here) still has to be balanced.
+            Apartment(unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok())
+        }
     }
 
-    fn wide(value: &str) -> Vec<u16> {
-        value.encode_utf16().chain(std::iter::once(0)).collect()
+    impl Drop for Apartment {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize() };
+            }
+        }
     }
 
-    /// The name an executable gives itself: `FileDescription` in its version
-    /// resource, which is the string the shell puts in its own menus. Most
-    /// applications name themselves only here, so without it the list would read
-    /// "firefox" where the desktop says "Firefox".
-    pub(crate) fn description(program: &str) -> Option<String> {
-        let file = wide(program);
-        let mut ignored = 0u32;
-        let size = unsafe { GetFileVersionInfoSizeW(file.as_ptr(), &mut ignored) };
-        if size == 0 {
-            return None;
+    fn take(text: PWSTR) -> String {
+        if text.is_null() {
+            return String::new();
         }
-        let mut block = vec![0u8; size as usize];
-        if unsafe { GetFileVersionInfoW(file.as_ptr(), 0, size, block.as_mut_ptr() as *mut c_void) }
-            == 0
-        {
-            return None;
-        }
-        let data = block.as_ptr() as *const c_void;
+        let out = unsafe { text.to_string() }.unwrap_or_default();
+        unsafe { CoTaskMemFree(Some(text.0 as _)) };
+        out
+    }
 
-        // The translation table names the language/code-page block to read.
-        let translations_key = wide(r"\VarFileInfo\Translation");
-        let mut translations: *mut c_void = std::ptr::null_mut();
-        let mut translations_len = 0u32;
-        if unsafe {
-            VerQueryValueW(
-                data,
-                translations_key.as_ptr(),
-                &mut translations,
-                &mut translations_len,
+    /// Every handler the shell offers under one filter, in its order.
+    fn enumerate(extension: &str, filter: ASSOC_FILTER) -> Vec<IAssocHandler> {
+        let Ok(list) = (unsafe { SHAssocEnumHandlers(&HSTRING::from(extension), filter) }) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        loop {
+            let mut one: [Option<IAssocHandler>; 1] = [None];
+            let mut fetched = 0u32;
+            if unsafe { list.Next(&mut one, Some(&mut fetched)) }.is_err() || fetched == 0 {
+                break;
+            }
+            match one[0].take() {
+                Some(handler) => out.push(handler),
+                None => break,
+            }
+        }
+        out
+    }
+
+    /// The handler's identity: the program path or packaged app id the shell
+    /// names it by, which stays the same across calls and threads.
+    fn handler_id(handler: &IAssocHandler) -> String {
+        unsafe { handler.GetName() }.map(take).unwrap_or_default()
+    }
+
+    /// The handlers for a type, recommended ones first, each once. A handler
+    /// with no name has nothing to show and is left out.
+    fn handlers(extension: &str) -> Vec<(IAssocHandler, String, String, bool)> {
+        let mut out: Vec<(IAssocHandler, String, String, bool)> = Vec::new();
+        for (filter, recommended) in [(ASSOC_FILTER_RECOMMENDED, true), (ASSOC_FILTER_NONE, false)] {
+            for handler in enumerate(extension, filter) {
+                let id = handler_id(&handler);
+                let name = unsafe { handler.GetUIName() }.map(take).unwrap_or_default();
+                if id.is_empty() || name.is_empty() {
+                    continue;
+                }
+                // The second pass repeats the first; one program registered under
+                // two ProgIDs also reaches the list twice under one name.
+                if out.iter().any(|(_, seen_id, seen_name, _)| {
+                    seen_id.eq_ignore_ascii_case(&id) || *seen_name == name
+                }) {
+                    continue;
+                }
+                out.push((handler, id, name, recommended));
+            }
+        }
+        out
+    }
+
+    /// `%SystemRoot%\x.dll` with its variables filled in. Icon locations use
+    /// them; nothing that reads a file does.
+    fn expand(text: &str) -> String {
+        let mut out = String::new();
+        let mut rest = text;
+        while let Some(start) = rest.find('%') {
+            out.push_str(&rest[..start]);
+            let after = &rest[start + 1..];
+            match after.find('%') {
+                Some(end) => {
+                    let name = &after[..end];
+                    match std::env::var(name) {
+                        Ok(value) if !name.is_empty() => out.push_str(&value),
+                        _ => {
+                            out.push('%');
+                            out.push_str(name);
+                            out.push('%');
+                        }
+                    }
+                    rest = &after[end + 1..];
+                }
+                None => {
+                    out.push('%');
+                    rest = after;
+                }
+            }
+        }
+        out.push_str(rest);
+        out
+    }
+
+    /// A handler's picture. A packaged app names an indirect `@{…}` resource
+    /// the shell resolves to its logo file; a program or DLL names an icon
+    /// resource, read here; a bare image file is handed over to be decoded.
+    fn icon(handler: &IAssocHandler) -> Option<AppIcon> {
+        let mut location = PWSTR::null();
+        let mut index = 0i32;
+        unsafe { handler.GetIconLocation(&mut location, &mut index) }.ok()?;
+        let location = take(location);
+        let location = location.trim();
+        if location.is_empty() {
+            return None;
+        }
+        if location.starts_with('@') {
+            let mut buffer = [0u16; 1024];
+            unsafe { SHLoadIndirectString(&HSTRING::from(location), &mut buffer, None) }.ok()?;
+            let end = buffer.iter().position(|unit| *unit == 0).unwrap_or(buffer.len());
+            let file = String::from_utf16_lossy(&buffer[..end]);
+            return (!file.is_empty()).then(|| AppIcon::File(file.into()));
+        }
+        let file = expand(location.trim_matches('"'));
+        let is_picture = std::path::Path::new(&file)
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| {
+                matches!(
+                    ext.to_ascii_lowercase().as_str(),
+                    "png" | "jpg" | "jpeg" | "bmp" | "gif" | "webp" | "svg"
+                )
+            });
+        if is_picture {
+            return Some(AppIcon::File(file.into()));
+        }
+        let (width, height, rgba) = crate::imagery::resource_icon(&file, index, ICON_PX)?;
+        Some(AppIcon::Rgba { width, height, rgba })
+    }
+
+    /// The name of the application the shell opens this type with today.
+    fn default_name(extension: &str) -> Option<String> {
+        let mut buffer = [0u16; 512];
+        let mut len = buffer.len() as u32;
+        let ok = unsafe {
+            AssocQueryStringW(
+                ASSOCF_INIT_IGNOREUNKNOWN,
+                ASSOCSTR_FRIENDLYAPPNAME,
+                &HSTRING::from(extension),
+                None,
+                Some(PWSTR(buffer.as_mut_ptr())),
+                &mut len,
             )
-        } == 0
-            || translations.is_null()
-            || translations_len < 4
-        {
+        }
+        .is_ok();
+        if !ok {
             return None;
         }
-        // SAFETY: the query reported at least one two-word pair at this address.
-        let pair = unsafe { std::slice::from_raw_parts(translations as *const u16, 2) };
-        let key = wide(&format!(
-            r"\StringFileInfo\{:04x}{:04x}\FileDescription",
-            pair[0], pair[1]
-        ));
-        let mut text: *mut c_void = std::ptr::null_mut();
-        let mut text_len = 0u32;
-        if unsafe { VerQueryValueW(data, key.as_ptr(), &mut text, &mut text_len) } == 0
-            || text.is_null()
-            || text_len == 0
-        {
-            return None;
-        }
-        // SAFETY: the query reported `text_len` UTF-16 units at this address.
-        let units = unsafe { std::slice::from_raw_parts(text as *const u16, text_len as usize) };
-        let end = units
-            .iter()
-            .position(|unit| *unit == 0)
-            .unwrap_or(units.len());
-        let name = String::from_utf16_lossy(&units[..end]).trim().to_string();
+        let end = buffer.iter().position(|unit| *unit == 0).unwrap_or(buffer.len());
+        let name = String::from_utf16_lossy(&buffer[..end]).trim().to_string();
         (!name.is_empty()).then_some(name)
-    }
-
-    /// The registry key that records the per-user default for an extension.
-    const USER_CHOICE: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts";
-
-    /// What a ProgID calls the application behind it.
-    ///
-    /// `HKCR\<ProgID>`'s own default value names the *document type* ("Text
-    /// Document"), not the program, so it is the wrong answer here. The
-    /// application block, then the command line, do name the program.
-    fn app_name(prog_id: &str) -> String {
-        if let Some(name) =
-            shell::reg_string(&format!(r"{prog_id}\Application"), Some("ApplicationName"))
-        {
-            return name;
-        }
-        if let Some(command) = shell::reg_string(&format!(r"{prog_id}\shell\open\command"), None)
-            && let Some(program) = program_of(&command)
-        {
-            if let Some(name) = description(program) {
-                return name;
-            }
-            if let Some(stem) = Path::new(program)
-                .file_stem()
-                .and_then(|stem| stem.to_str())
-            {
-                return stem.to_string();
-            }
-        }
-        prog_id.to_string()
-    }
-
-    /// The executable a ProgID runs, for spotting the same program registered
-    /// twice under two ProgIDs.
-    fn app_program(prog_id: &str) -> Option<String> {
-        let command = shell::reg_string(&format!(r"{prog_id}\shell\open\command"), None)?;
-        program_of(&command).map(|program| program.to_ascii_lowercase())
-    }
-
-    /// The ProgID the shell would use today, from the per-user choice.
-    fn user_choice(extension: &str) -> Option<String> {
-        shell::reg_user_string(
-            &format!(r"{USER_CHOICE}\{extension}\UserChoice"),
-            Some("ProgId"),
-        )
     }
 
     pub fn open_with(path: &str) -> OpenWith {
@@ -796,82 +867,23 @@ mod win {
                 "This file has no extension, so Windows has no type to ask about.",
             );
         }
-        let default_prog_id = user_choice(&extension);
-
-        let mut candidates: Vec<String> = Vec::new();
-        let push_open_with_list = |key: &str, out: &mut Vec<String>| {
-            for entry in shell::reg_subkeys(key) {
-                if entry.eq_ignore_ascii_case("MRUList") || entry.eq_ignore_ascii_case("OpenWithList") {
-                    continue;
+        let _com = Apartment::enter();
+        let default = default_name(&extension);
+        let mut default_app = None;
+        let apps = handlers(&extension)
+            .into_iter()
+            .map(|(handler, id, name, recommended)| {
+                if default_app.is_none() && default.as_deref() == Some(name.as_str()) {
+                    default_app = Some(id.clone());
                 }
-                if entry.contains('\\') {
-                    out.push(entry);
-                } else {
-                    out.push(format!(r"Applications\{entry}"));
+                AppEntry {
+                    icon: icon(&handler),
+                    id,
+                    name,
+                    recommended,
                 }
-            }
-        };
-        // What the machine associates with the type, then everything that
-        // declared itself for it.
-        candidates.extend(shell::reg_string(&extension, None));
-        candidates.extend(shell::reg_subkeys(&format!(r"{extension}\OpenWithProgids")));
-        push_open_with_list(&format!(r"{extension}\OpenWithList"), &mut candidates);
-        candidates.extend(shell::reg_subkeys(&format!(
-            r"SystemFileAssociations\{extension}\OpenWithProgids"
-        )));
-        push_open_with_list(&format!(r"SystemFileAssociations\{extension}\OpenWithList"), &mut candidates);
-        // PerceivedType (e.g. "text" for .md/.rs/.json -> Notepad, editors, etc.)
-        if let Some(perceived) = shell::reg_string(&extension, Some("PerceivedType"))
-            && !perceived.is_empty()
-        {
-            candidates.extend(shell::reg_subkeys(&format!(
-                r"SystemFileAssociations\{perceived}\OpenWithProgids"
-            )));
-            push_open_with_list(
-                &format!(r"SystemFileAssociations\{perceived}\OpenWithList"),
-                &mut candidates,
-            );
-        }
-        candidates.extend(shell::reg_subkeys(r"*\OpenWithProgids"));
-        push_open_with_list(r"*\OpenWithList", &mut candidates);
-        // Applications that accept the type list it under SupportedTypes.
-        for exe in shell::reg_subkeys("Applications") {
-            let key = format!(r"Applications\{exe}\SupportedTypes");
-            if shell::reg_has_value(&key, &extension) {
-                candidates.push(format!(r"Applications\{exe}"));
-            }
-        }
-        candidates.extend(default_prog_id.clone());
-
-        let mut apps: Vec<AppEntry> = Vec::new();
-        let mut seen_ids: HashSet<String> = HashSet::new();
-        // Two ProgIDs can point at one program; the list must not show it twice.
-        let mut seen_programs: HashSet<String> = HashSet::new();
-        for prog_id in candidates {
-            if prog_id.is_empty() || !seen_ids.insert(prog_id.to_ascii_lowercase()) {
-                continue;
-            }
-            if let Some(program) = app_program(&prog_id)
-                && !seen_programs.insert(program)
-            {
-                continue;
-            }
-            // A ProgID with no command anywhere cannot be started, so it is not a
-            // candidate: it is usually a document class, not an application.
-            if !shell::reg_key_exists(&format!(r"{prog_id}\shell\open\command"))
-                && !shell::reg_key_exists(&format!(r"{prog_id}\Application"))
-            {
-                continue;
-            }
-            apps.push(AppEntry {
-                id: prog_id.clone(),
-                name: app_name(&prog_id),
-            });
-        }
-        apps.sort_by_cached_key(|app| app.name.to_lowercase());
-
-        let default_app = default_prog_id;
-
+            })
+            .collect();
         OpenWith {
             kind: extension,
             default_app,
@@ -883,12 +895,65 @@ mod win {
         }
     }
 
+    /// The shell's data object for one file, the one Explorer hands a handler.
+    fn data_object(path: &str) -> Result<IDataObject, String> {
+        let item: IShellItem = unsafe { SHCreateItemFromParsingName(&HSTRING::from(path), None) }
+            .map_err(|err| format!("Windows could not find the file: {}", err.message()))?;
+        unsafe { item.BindToHandler(None, &BHID_DataObject) }
+            .map_err(|err| format!("Windows could not prepare the file: {}", err.message()))
+    }
+
+    /// Open the file with one handler, found again by its id on this thread:
+    /// the shell's handler objects belong to the apartment that made them.
+    /// An id that names no handler is a ProgID remembered by an older Lyre,
+    /// which the shell can still open the file as.
     pub fn open_with_app(path: &str, app_id: &str) -> Result<(), String> {
-        shell::open_as(app_id, path)
+        let extension = extension_of(path);
+        let _com = Apartment::enter();
+        let found = handlers(&extension)
+            .into_iter()
+            .find(|(_, id, _, _)| id.eq_ignore_ascii_case(app_id));
+        let Some((handler, _, name, _)) = found else {
+            return shell::open_as(app_id, path);
+        };
+        let data = data_object(path)?;
+        unsafe { handler.Invoke(&data) }
+            .map_err(|err| format!("Could not open the file with {name}: {}", err.message()))
     }
 
     pub fn set_default_app(_path: &str, _app_id: &str) -> Result<String, String> {
         Err("Windows protects file associations; use its own picker to change the default.".into())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::expand;
+
+        #[test]
+        fn icon_locations_have_their_variables_filled_in() {
+            let root = std::env::var("SystemRoot").expect("Windows sets SystemRoot");
+            assert_eq!(expand(r"%SystemRoot%\x.dll"), format!(r"{root}\x.dll"));
+            assert_eq!(expand(r"%NoSuchLyreVar%\x"), r"%NoSuchLyreVar%\x");
+            assert_eq!(expand("100%"), "100%");
+            assert_eq!(expand(r"C:\plain.exe"), r"C:\plain.exe");
+        }
+
+        #[test]
+        fn a_text_file_lists_handlers_with_names_and_ids() {
+            let dir = std::env::temp_dir().join(format!("lyre-openwith-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let file = dir.join("note.txt");
+            std::fs::write(&file, "hi").unwrap();
+            let answer = super::open_with(file.to_str().unwrap());
+            let _ = std::fs::remove_dir_all(&dir);
+            assert_eq!(answer.kind, ".txt");
+            assert!(!answer.apps.is_empty(), "every Windows install opens .txt with something");
+            assert!(answer.apps.iter().all(|app| !app.id.is_empty() && !app.name.is_empty()));
+            let mut ids: Vec<String> = answer.apps.iter().map(|app| app.id.to_lowercase()).collect();
+            ids.sort();
+            ids.dedup();
+            assert_eq!(ids.len(), answer.apps.len(), "each handler is listed once");
+        }
     }
 }
 
@@ -1026,17 +1091,6 @@ mod tests {
             "text/plain",
             "unknown types are left alone"
         );
-    }
-
-    #[test]
-    fn the_program_is_the_first_token_even_when_quoted() {
-        assert_eq!(program_of("editor %F"), Some("editor"));
-        assert_eq!(
-            program_of("\"/opt/My App/bin/run\" %f"),
-            Some("/opt/My App/bin/run")
-        );
-        assert_eq!(program_of("   "), None);
-        assert_eq!(program_of(""), None);
     }
 
     #[test]

@@ -243,6 +243,8 @@ Platform differences are real and are described in
 - Being the default folder handler exists on Linux (a `.desktop` entry claiming
   `inode/directory`) and on Windows (a per-user override of the shell's folder
   verb, no administrator rights). macOS has no route: Finder is the shell.
+- Win+E opens Lyre on Windows only, through a keyboard hook, because the shell
+  starts Explorer for that key by full path. Linux and macOS have no such key.
 - Being other apps' Open and Save dialog exists on Windows only. Linux apps ask
   the desktop portal for their file chooser, which Lyre does not provide yet.
 - Open with hands off to the system picker on Windows, and reads `.desktop`

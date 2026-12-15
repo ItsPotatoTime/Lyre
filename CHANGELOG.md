@@ -6,6 +6,10 @@ release notes rather than a second copy of them.
 
 ## [Unreleased]
 
+### Added
+
+- **Win+E opens Lyre (Windows).** While Lyre is the default file manager, Win+E opens a Lyre window instead of Explorer. A small helper process takes the key while a Lyre window is open. Making Lyre the default turns on "Take Win+E even with Lyre closed", which keeps the helper running from sign-in; the More menu turns it off. Start does not open on the Windows key's release, and Win+Shift+E and the other chords stay with Windows.
+
 ## [0.4.1]
 
 An incremental release: files copied in Lyre now paste into other apps, and large drops from archivers arrive whole.

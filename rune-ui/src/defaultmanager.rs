@@ -6,7 +6,7 @@
 //! `Drive`); overriding each command per user is what every third-party file
 //! manager does. Which surface consults which verb was measured on Windows 11,
 //! not assumed. Win+E is not one of them (the shell spawns explorer.exe by full
-//! path), so it is taken at the keyboard instead — a separate module, later.
+//! path), so it is taken at the keyboard instead, in `winkey`.
 //! macOS offers neither: Finder is the shell and no verb is consulted.
 //!
 //! Ported from the old Tauri backend; the registry round trip is exercised by an
@@ -406,7 +406,6 @@ mod platform {
         }
     }
 
-    #[allow(dead_code)]
     pub fn is_current_handler() -> bool {
         let Ok(exe) = std::env::current_exe() else { return false };
         let ours = handler_command(&exe.to_string_lossy());
@@ -464,6 +463,9 @@ mod platform {
         }
         clear_legacy();
         let _ = std::fs::remove_file(backup_path());
+        // Nothing left for Win+E to open while Lyre is not the handler, and an
+        // uninstall must not leave a logon entry naming a deleted executable.
+        let _ = crate::winkey::set_agent(false);
         Ok(state())
     }
 
@@ -589,9 +591,8 @@ fn handler_command(exe: &str) -> String {
 }
 
 /// Whether this application is the folder handler the shell would use now.
-/// Read by the Win+E hook (a later module); kept here so the handler state lives
-/// in one place.
-#[allow(dead_code)]
+/// Read by the Win+E helper; kept here so the handler state lives in one place.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn is_current_handler() -> bool {
     #[cfg(windows)]
     {

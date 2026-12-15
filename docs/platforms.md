@@ -60,35 +60,47 @@ Win+E is not one of those verbs. Measured on Windows 11 25H2, the key spawns a
 new process, `"C:\Windows\explorer.exe" ::{52205FD8-5DFB-447D-801A-D0B52F2E83E1}`.
 That is a full path, so it consults neither the CLSID verb nor `App Paths`, and
 no registry key can intercept it. What can be intercepted is the keystroke, so
-while Lyre is the folder handler it installs a low level keyboard hook, takes
-Win+E, and opens a window itself.
+while Lyre is the folder handler a low level keyboard hook takes Win+E and opens
+a Lyre window instead. rustyfiles does the same, for the same reason.
 
-Two limits come with that. The hook lives in the running process, so Win+E goes
-back to Explorer once every Lyre window is closed. And because each press opens a
-new process rather than reusing the running window, every instance hooks the key
-and a short lived named mutex decides which one opens the window for a given
-press. An earlier version let only one instance hook, which meant closing that
-window quietly returned Win+E to Explorer for every other window. Win+Shift+E,
-Win+Ctrl+E and Win+Alt+E are left alone.
+The hook lives in a helper process, `Lyre.exe --win-e-helper`, not in a window:
+a low level hook is not reliably called while a window of the process that
+installed it has the foreground. Every Lyre window starts the helper if it is not
+running, a named mutex keeps it to one, and it stops once no Lyre window is left.
+It has one hidden window, which the installer closes so the executable can be
+replaced.
 
-The hook runs on a thread of its own, not the one that draws the window: a low
-level hook is delivered through the installing thread's message queue and the
-system stops consulting a thread that answers too slowly, so a busy frame could
-lose the key. The Windows key is tracked from the key stream rather than read when
-the callback runs, for the same reason. Each press writes one line to
-`%LOCALAPPDATA%\Lyre\hotkey.log` saying whether the key arrived, what the modifier
-state was, and whether it was taken, which is what makes "Win+E still opens
-Explorer" answerable without a debugger.
+The hook runs on a thread of its own and its callback does nothing slow, because
+the system stops consulting a hook that answers late. Four details come from
+rustyfiles' key layer:
+
+- A taken press is masked with one key no keyboard has (0xE8). Without it the
+  shell sees the Windows key go down and up with nothing between, and opens Start
+  on the release.
+- The repeats and the release of a taken `E` are swallowed too, so a held key
+  opens one window and the program in front never sees half a key.
+- Injected keys are never taken.
+- Whether the Windows key is down is asked of the keyboard when `E` is pressed.
+  Win+L locks the session before the hook sees the release, and a remembered
+  state would then take every later `e`.
+
+Win+Shift+E, Win+Ctrl+E and Win+Alt+E are left alone. The helper allows the new
+window to take the foreground before starting it, since otherwise it opens behind
+the window that had the keyboard. Each press writes one line to
+`%LOCALAPPDATA%\Lyre\hotkey.log` saying whether it was taken or why not, which
+is what makes "Win+E still opens Explorer" answerable without a debugger.
 
 ### Win+E with Lyre closed
 
-The hook lives in a process, so with every window closed there is nothing to take
-the key. "Take Win+E even with Lyre closed" in the More menu registers `LyreWinE`
-under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, which starts
-`lyre.exe --win-e-agent` with the session. That is the same helper with one
-difference: it does not stop when the last window closes, and it watches the
-logon entry so turning the switch off ends it within a few seconds. It costs
-about 9 MB and has no window.
+With every window closed the helper stops, and Win+E goes back to Explorer.
+"Take Win+E even with Lyre closed" in the More menu registers `LyreWinE` under
+`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, which starts
+`Lyre.exe --win-e-agent` with the session, and starts it at once. That is the same
+helper, which then stays while the entry is there; turning the switch off ends it
+once no window is left. Making Lyre the default turns the switch on; the More
+menu item turns it off. "Stop opening folders with Lyre" and the uninstaller
+remove the entry too. rustyfiles' "instead of Explorer" mode does the same: it
+starts with Windows and waits in the background.
 
 The alternative would be an Image File Execution Options shim on `explorer.exe`.
 It catches more, because Win+E, the taskbar button, the Start menu entry and even

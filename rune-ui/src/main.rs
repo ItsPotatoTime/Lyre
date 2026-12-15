@@ -51,6 +51,7 @@ mod updates;
 mod volumes;
 mod wallpaper;
 mod watch;
+mod winkey;
 
 // Metrics and colours sampled from the four reference captures. The chrome is
 // three distinct bands, not one surface: a near-black tab strip, a Mica-tinted
@@ -5814,6 +5815,19 @@ fn menu_overlay(s: &App, p: Paint) -> El {
                                 }),
                         );
                         h += MENU_ROW_H;
+                        if cfg!(windows) {
+                            rows.push(
+                                menu_item(p, "Take Win+E even with Lyre closed", winkey::agent_enabled().then_some(Ico::Check), None, false)
+                                    .on_press(|s: &mut App| {
+                                        match winkey::set_agent(!winkey::agent_enabled()) {
+                                            Ok(true) => s.notice = "Win+E opens Lyre even with every window closed".into(),
+                                            Ok(false) => s.notice = "Win+E opens Lyre only while a Lyre window is open".into(),
+                                            Err(e) => s.notice = e,
+                                        }
+                                    }),
+                            );
+                            h += MENU_ROW_H;
+                        }
                     } else {
                         rows.push(
                             menu_item(p, "Open folders with Lyre…", Some(Ico::ThisPc), None, false)
@@ -7469,8 +7483,16 @@ fn press_dialog_button(s: &mut App, button: DialogButton) {
         }
         DialogButton::MakeDefault => {
             match defaultmanager::make_default() {
-                Ok(state) if state.dialogs => s.notice = "Lyre now opens folders and other apps' Open and Save dialogs".into(),
-                Ok(_) => s.notice = "Lyre now opens folders".into(),
+                Ok(state) => {
+                    // Win+E follows the default even with Lyre closed; the More
+                    // menu turns that off. Win+E does not exist off Windows.
+                    let _ = winkey::set_agent(true);
+                    s.notice = if state.dialogs {
+                        "Lyre now opens folders and other apps' Open and Save dialogs".into()
+                    } else {
+                        "Lyre now opens folders".into()
+                    };
+                }
                 Err(e) => s.notice = e,
             }
             s.dialog = None;
@@ -12927,6 +12949,10 @@ fn main() {
         }
         return;
     }
+    // The Win+E helper: no window, only the keyboard hook.
+    if winkey::run_helper_if_asked() {
+        return;
+    }
     // Another app's Open or Save dialog: this window answers it and ends.
     let picking = match picker::launch() {
         picker::Launch::Normal => false,
@@ -12940,6 +12966,11 @@ fn main() {
     // namespace) is handed back rather than opened as a folder.
     if !picking && defaultmanager::forward_unhostable_launch() {
         return;
+    }
+    // Win+E is launched by full path, so no shell verb catches it: a helper
+    // takes the key while Lyre is the folder handler.
+    if !picking && !is_headless() {
+        winkey::install();
     }
     // Before any window opens, so the first frame already shows the favorites
     // and pins the 0.2 application left behind.

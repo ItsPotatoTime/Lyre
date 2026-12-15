@@ -57,6 +57,14 @@ Section "Install"
     SendMessage $0 ${WM_CLOSE} 0 0
     Sleep 900
   ${EndIf}
+  ; The Win+E helper has no visible window but holds the executable too. It
+  ; stops on WM_CLOSE to its hidden window.
+  ${For} $1 1 10
+    FindWindow $0 "LyreWinE"
+    ${IfThen} $0 = 0 ${|} ${Break} ${|}
+    SendMessage $0 ${WM_CLOSE} 0 0
+    Sleep 200
+  ${Next}
 
   SetOutPath "$INSTDIR"
   File /oname=Lyre.exe "${BINARY}"
@@ -85,6 +93,14 @@ Section "Uninstall"
   SetShellVarContext current
   ; Folders and other apps' Open and Save dialogs go back to whatever had them.
   ExecWait '"$INSTDIR\Lyre.exe" --restore-default'
+  ; The Win+E helper has no visible window but holds the executable too. It
+  ; stops on WM_CLOSE to its hidden window.
+  ${For} $1 1 10
+    FindWindow $0 "LyreWinE"
+    ${IfThen} $0 = 0 ${|} ${Break} ${|}
+    SendMessage $0 ${WM_CLOSE} 0 0
+    Sleep 200
+  ${Next}
   Delete "$DESKTOP\${PRODUCT}.lnk"
   Delete "$SMPROGRAMS\${PRODUCT}\${PRODUCT}.lnk"
   Delete "$SMPROGRAMS\${PRODUCT}\Uninstall.lnk"

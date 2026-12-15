@@ -118,6 +118,7 @@ pub fn cancel_if_unanswered() {
 
 fn send(response: &Response) {
     let Some(mut session) = SESSION.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
+    hand_back();
     if lyre_dialog::proto::write_msg(&mut session.pipe, response).is_ok() {
         // On a pipe this waits until the DLL has read everything written.
         let _ = session.pipe.sync_all();
@@ -261,37 +262,79 @@ pub fn with_extension(request: &Request, filter: usize, path: PathBuf) -> PathBu
     }
 }
 
-/// Puts the window over the app that asked and gives it the request's title.
+/// This window, once it exists, for handing the app its focus back.
 #[cfg(windows)]
-pub fn attach_window(hwnd: isize) {
+static WINDOW: OnceLock<isize> = OnceLock::new();
+
+#[cfg(windows)]
+mod user32 {
     use std::ffi::c_void;
     #[link(name = "user32")]
     unsafe extern "system" {
-        fn SetWindowLongPtrW(hwnd: *mut c_void, index: i32, value: isize) -> isize;
-        fn SetWindowTextW(hwnd: *mut c_void, text: *const u16) -> i32;
-        fn SetForegroundWindow(hwnd: *mut c_void) -> i32;
-        fn IsWindow(hwnd: *mut c_void) -> i32;
+        pub fn SetWindowLongPtrW(hwnd: *mut c_void, index: i32, value: isize) -> isize;
+        pub fn SetWindowTextW(hwnd: *mut c_void, text: *const u16) -> i32;
+        pub fn SetForegroundWindow(hwnd: *mut c_void) -> i32;
+        pub fn IsWindow(hwnd: *mut c_void) -> i32;
+        pub fn EnableWindow(hwnd: *mut c_void, enable: i32) -> i32;
+        pub fn ShowWindow(hwnd: isize, cmd: i32) -> i32;
     }
-    const GWLP_HWNDPARENT: i32 = -8;
+    pub const GWLP_HWNDPARENT: i32 = -8;
+    pub const SW_HIDE: i32 = 0;
+}
+
+/// The app's window, when it named one that still exists.
+#[cfg(windows)]
+fn owner() -> Option<*mut std::ffi::c_void> {
+    let owner = request()?.owner as *mut std::ffi::c_void;
+    // SAFETY: IsWindow accepts any value and only reports whether it is a window.
+    (!owner.is_null() && unsafe { user32::IsWindow(owner) } != 0).then_some(owner)
+}
+
+/// Puts the window over the app that asked and gives it the request's title.
+#[cfg(windows)]
+pub fn attach_window(hwnd: isize) {
     let Some(request) = request() else { return };
-    let window = hwnd as *mut c_void;
+    let _ = WINDOW.set(hwnd);
+    let window = hwnd as *mut std::ffi::c_void;
     let title: Vec<u16> = title(request).encode_utf16().chain(std::iter::once(0)).collect();
     // SAFETY: `window` is this process's own top-level window, and the owner is
     // checked to be a window before this one is placed over it.
     unsafe {
-        let owner = request.owner as *mut c_void;
-        if !owner.is_null() && IsWindow(owner) != 0 {
-            // An owned window stays above its owner and minimises with it, which is
-            // how a dialog behaves; the owner itself is disabled by the DLL.
-            SetWindowLongPtrW(window, GWLP_HWNDPARENT, request.owner);
+        if owner().is_some() {
+            // An owned window stays above its owner, which is how a dialog
+            // behaves; the owner itself is disabled by the DLL.
+            user32::SetWindowLongPtrW(window, user32::GWLP_HWNDPARENT, request.owner);
         }
-        SetWindowTextW(window, title.as_ptr());
-        SetForegroundWindow(window);
+        user32::SetWindowTextW(window, title.as_ptr());
+        user32::SetForegroundWindow(window);
+    }
+}
+
+/// Gives the app its window back before this one goes, as a modal dialog does.
+/// Windows activates another window when the active one closes, and the app's
+/// was still disabled then, so it was passed over and fell behind everything
+/// else, which looked like it had minimised. Enabled and activated first, the
+/// app is the window that comes to the front. This process is still the
+/// foreground one here, so Windows lets it hand the foreground over.
+#[cfg(windows)]
+fn hand_back() {
+    let Some(owner) = owner() else { return };
+    // SAFETY: `owner` was checked to be a window; WINDOW is this process's own.
+    unsafe {
+        user32::EnableWindow(owner, 1);
+        if let Some(&window) = WINDOW.get() {
+            user32::SetWindowLongPtrW(window as *mut std::ffi::c_void, user32::GWLP_HWNDPARENT, 0);
+            user32::ShowWindow(window, user32::SW_HIDE);
+        }
+        user32::SetForegroundWindow(owner);
     }
 }
 
 #[cfg(not(windows))]
 pub fn attach_window(_hwnd: isize) {}
+
+#[cfg(not(windows))]
+fn hand_back() {}
 
 #[cfg(test)]
 mod tests {

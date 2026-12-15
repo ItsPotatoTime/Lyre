@@ -137,7 +137,8 @@ Each dialog object the DLL hands out wraps Windows' own, taken straight from
 starts `Lyre.exe --pick <pipe>` and sends the request (mode, title, file types,
 start folder, file name) over a named pipe that only that executable may answer.
 The program's window is disabled and its messages keep flowing while the picker
-is open. The picker is the normal window with a bar along the bottom: a file name
+is open; before the picker closes it enables that window again and brings it to
+the front, so the program does not fall behind other windows. The picker is the normal window with a bar along the bottom: a file name
 box, the file types, OK and Cancel, and "Use Windows' dialog" to show the system
 dialog for this one pick. Opening a file answers with it; Enter or OK answers
 with the name typed or the selection. A Save adds the extension of the type

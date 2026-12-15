@@ -27,7 +27,7 @@ use std::time::Instant;
 
 use rune::color::hex;
 use rune::{
-    Align, AppSpec, Color, Cursor, Cx, El, GrowthSpec, Image, ImageCache, Key, KeyEvent, LineCap,
+    Align, AppSpec, Color, Curve, Cursor, Cx, Easing, El, GrowthSpec, Image, ImageCache, Key, KeyEvent, LineCap,
     Live, Phase, Pixels, ScrollSpec, Shape, Span, Spring, SurfaceFit, TextEdit, TextStyle,
     Transition, Tx, WindowOptions, WindowSpec, canvas, col, el, row, run_windows, text, text_input,
 };
@@ -84,6 +84,13 @@ const MENU_W: f32 = 248.0;
 /// Lyre", shell verbs) than the command-bar flyouts, so they get extra room.
 const MENU_W_WIDE: f32 = 288.0;
 const MENU_ROW_H: f32 = 30.0;
+/// Fluent's decelerate curve (DESIGN.md, Motion): a flyout arrives fast and
+/// settles gently, so it feels quick without snapping into place.
+const DECELERATE: Easing = Easing::cubic(0.1, 0.9, 0.2, 1.0);
+/// How long a menu takes to open and to close, in seconds (DESIGN.md: 167 ms
+/// in, a shorter 83 ms out so a dismissed menu never lingers).
+const MENU_ENTER: f32 = 0.167;
+const MENU_EXIT: f32 = 0.083;
 
 /// Which right-click menu an item belongs to: the customize dialog has a tab
 /// for each.
@@ -2567,6 +2574,7 @@ fn poll(s: &mut App, _t: f64, tx: &mut Tx) -> bool {
         refresh_volumes(s);
     }
     changed |= drain_volumes(s);
+    let was_held = shell_held(s);
     changed |= drain_shell_menu(s);
     sync_shell_menu(s);
     // A menu held back for Windows' items shows when they come or the wait
@@ -2579,6 +2587,11 @@ fn poll(s: &mut App, _t: f64, tx: &mut Tx) -> bool {
             s.shell_hold = None;
             changed = true;
         }
+    }
+    // The commit that shows a held menu comes from here, not from the click,
+    // and Rune mounts what no input caused at once. Ask for the entrance.
+    if menu_released(s, was_held) {
+        tx.animated();
     }
     if s.search_edit.text != s.search_query {
         let q = s.search_edit.text.clone();
@@ -5598,6 +5611,20 @@ fn shell_held(s: &App) -> bool {
     s.shell_pending.is_some() && s.shell_hold.is_some_and(|until| Instant::now() < until)
 }
 
+/// Whether a right-click menu held back for Windows' items shows this frame.
+fn menu_released(s: &App, was_held: bool) -> bool {
+    was_held && matches!(s.menu, Some(Menu::Context { .. })) && !shell_held(s)
+}
+
+/// Where a menu at `(x, y)` grows from, in units of its own size: the corner
+/// nearest the point it was opened at `(ax, ay)`. A menu pushed up or left to
+/// stay in the window grows from its bottom or right edge.
+fn menu_origin(x: f32, y: f32, ax: f32, ay: f32) -> (f32, f32) {
+    let ox = if x + 0.5 < ax { 1.0 } else { 0.0 };
+    let oy = if y + 0.5 < ay { 1.0 } else { 0.0 };
+    (ox, oy)
+}
+
 /// Take the shell thread's answers; true to redraw.
 fn drain_shell_menu(s: &mut App) -> bool {
     let mut changed = false;
@@ -6580,16 +6607,33 @@ fn menu_overlay(s: &App, p: Paint) -> El {
     };
     let x = ax.clamp(8.0, (ww - mw - 8.0).max(8.0));
     let y = ay.clamp(8.0, (wh - h - 8.0).max(8.0));
+    // The menu opens out of the point it was asked for: a short fade, a
+    // slight grow from that corner and a few points of travel toward it, on
+    // the decelerate curve. Keyed by that point, so a second right-click
+    // elsewhere opens a fresh menu there rather than sliding the old one over.
+    // Rune turns this into a plain fade under Reduce Motion.
+    let (ox, oy) = menu_origin(x, y, ax, ay);
+    let rise = if oy > 0.5 { 6.0 } else { -6.0 };
     // The panel swallows a press on its own padding so a near miss neither
     // picks an item nor dismisses. Outside it, the body scrim (see `content`)
     // closes the menu and keeps the press from the rows behind.
     let panel = style_panel(
         col()
-            .key("menu-panel")
+            .key(format!("menu-panel@{}x{}", ax.round(), ay.round()))
             .absolute(x, y)
             .w(mw)
             .py(4.0)
-            .px(4.0),
+            .px(4.0)
+            .origin(ox, oy)
+            .transition(
+                Transition::offset(0.0, rise)
+                    .combined(Transition::scale(0.96))
+                    .combined(Transition::opacity()),
+            )
+            .transition_motion(
+                Curve::tween(MENU_ENTER, DECELERATE),
+                Curve::tween(MENU_EXIT, Easing::EASE_IN),
+            ),
         s,
         p,
     );
@@ -6942,8 +6986,13 @@ fn style_panel(mut panel: El, s: &App, p: Paint) -> El {
         panel = panel.backdrop_blur(sigma);
     }
     if panel_shadows(s) {
-        let shadow_alpha = if s.dark { 0.50 } else { 0.22 };
-        panel = panel.shadow(8.0, 28.0, Color::BLACK.alpha(shadow_alpha));
+        // Fluent's flyout elevation: a soft key shadow that lifts the panel,
+        // and a tight ambient one that crisps its edge. One heavy blur read
+        // as a smudge, darkest of all in dark mode.
+        let (key, ambient) = if s.dark { (0.28, 0.24) } else { (0.14, 0.12) };
+        panel = panel
+            .shadow(8.0, 16.0, Color::BLACK.alpha(key))
+            .shadow(0.0, 2.0, Color::BLACK.alpha(ambient));
     }
     panel
 }
@@ -13870,6 +13919,35 @@ mod menu_custom_tests {
         assert!(s.shell_pending.is_none());
         #[cfg(not(target_os = "windows"))]
         assert!(s.shell_error.is_some());
+    }
+
+    /// A menu held for Windows' items used to pop in whole when the wait
+    /// ended, because nothing the person did caused that frame. The frame that
+    /// shows it is now known, so the opening animation can play on it.
+    #[test]
+    fn a_held_menu_still_animates_open() {
+        let mut s = init();
+        s.menu = Some(Menu::Context { scope: CtxScope::Background, target: 0, x: 0.0, y: 0.0 });
+        s.shell_pending = Some((customize_target(&s), Some(Vec::new())));
+        s.shell_hold = Some(Instant::now() + std::time::Duration::from_secs(60));
+        let was_held = shell_held(&s);
+        assert!(was_held);
+        assert!(!menu_released(&s, was_held), "still waiting, so nothing shows yet");
+        s.shell_hold = None;
+        assert!(menu_released(&s, was_held), "the wait ended, so the menu shows now");
+        assert!(!menu_released(&s, false), "a menu that was never held opens on the click");
+        s.menu = None;
+        assert!(!menu_released(&s, was_held), "a menu closed during the wait has nothing to show");
+    }
+
+    /// The menu grows out of the corner nearest the click, also when it had to
+    /// move up or left to stay inside the window.
+    #[test]
+    fn a_menu_opens_from_the_click() {
+        assert_eq!(menu_origin(420.0, 200.0, 420.0, 200.0), (0.0, 0.0));
+        assert_eq!(menu_origin(300.0, 200.0, 580.0, 200.0), (1.0, 0.0));
+        assert_eq!(menu_origin(420.0, 120.0, 420.0, 560.0), (0.0, 1.0));
+        assert_eq!(menu_origin(300.0, 120.0, 580.0, 560.0), (1.0, 1.0));
     }
 
     /// Only the items turned on reach the menu, and a submenu shows as a heading

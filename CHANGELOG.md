@@ -11,6 +11,10 @@ release notes rather than a second copy of them.
 - **Win+E opens Lyre (Windows).** While Lyre is the default file manager, Win+E opens a Lyre window instead of Explorer. A small helper process takes the key while a Lyre window is open. Making Lyre the default turns on "Take Win+E even with Lyre closed", which keeps the helper running from sign-in; the More menu turns it off. Start does not open on the Windows key's release, and Win+Shift+E and the other chords stay with Windows.
 - **Other apps' right-click items (Windows).** "Customize context menu" can show the items Windows and installed apps add to Explorer's menu, such as Bitdefender's "Scan with Bitdefender", 7-Zip and other Windows 11 app commands. Lyre reads Windows' own menu on a separate thread, only after "Show items from Windows and other apps" is ticked, and each item stays off until it is switched on. This replaces switching on one extension at a time; registry items already switched on stay on.
 
+### Changed
+
+- **Menus open smoothly.** Right-click and toolbar menus fade in, grow slightly out of the corner nearest the click and settle on Fluent's decelerate curve over 167 ms, and close in 83 ms. A right-click menu that waits for other apps' items now animates open too, instead of popping in, and menus have a softer two-layer shadow.
+
 ### Fixed
 
 - **Customize context menu.** Groups open and close on a click instead of on hover, so the list scrolls. It has a tab for files and folders and one for a folder's empty area, and lists every item Lyre's menus show, including Open file location, Sort by and View.

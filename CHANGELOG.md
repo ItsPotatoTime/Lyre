@@ -6,6 +6,10 @@ release notes rather than a second copy of them.
 
 ## [Unreleased]
 
+## [0.4.2]
+
+An incremental release: Network becomes Cloud, with Google Drive, OneDrive, Dropbox, WebDAV, Seafile and S3 drives, two-way folder sync, and Win+E opening Lyre.
+
 ### Added
 
 - **Cloud drives.** The Network place is now Cloud. Link Google Drive, OneDrive, Dropbox, WebDAV or Nextcloud, Seafile, S3-compatible storage and (on Linux and macOS) SFTP, with as many accounts of each as you like. Each drive has a card with its account, how full it is and whether it is connected, a nickname you choose, and can be pinned to the sidebar. Inside a drive, breadcrumbs, Back, Up, the address bar, sorting, views and search work as in any folder; copy, cut, paste and drag move files between drives and this computer, an opened file is kept, so it opens again without a download unless it changed on the drive, and goes back up when it is saved. Open with and Windows' menu items work on drive files too, and each drive's menu can clear its cached files. A Seafile drive is the whole account: every library, own, shared and group, appears as a folder, encrypted ones open with their password, and only a sign-in token is kept. Any drive folder or library can also be synced to a real folder on this computer, both ways, while Lyre is open; a file changed on both sides is kept twice, deletions go to the Recycle Bin or the drive's trash, and many deletions at once wait for you. Google Drive signs in with one button in builds that carry Lyre's own Google client, and otherwise walks through registering your own, step by step. A drive whose sign-in expires offers Sign in again and keeps its nickname and pins. Passwords and sign-ins stay in the system keychain. [docs/cloud.md](docs/cloud.md)

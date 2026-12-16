@@ -14140,6 +14140,14 @@ fn main() {
             ("cloud-empty", |s| cloudui::scene(s, "empty")),
             ("cloud", |s| cloudui::scene(s, "drives")),
             ("cloud-add", |s| cloudui::scene(s, "add")),
+            ("cloud-light", |s| {
+                s.dark = false;
+                cloudui::scene(s, "drives");
+            }),
+            ("cloud-add-light", |s| {
+                s.dark = false;
+                cloudui::scene(s, "add");
+            }),
             ("cloud-google", |s| cloudui::scene(s, "google")),
             ("cloud-remote", |s| cloudui::scene(s, "remote")),
             ("cloud-files", |s| cloudui::scene(s, "files")),

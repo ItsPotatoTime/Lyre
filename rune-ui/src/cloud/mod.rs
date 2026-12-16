@@ -102,15 +102,16 @@ impl Provider {
         !matches!(self, Provider::Sftp) || cfg!(unix)
     }
 
-    /// The brand colours the drive mark is drawn in.
+    /// The brand colours the drive mark is drawn in, or Lyre's own hues where Lyre draws its own.
     pub fn colors(self) -> [&'static str; 3] {
         match self {
             Provider::GoogleDrive => ["#1fa463", "#ffd04b", "#4687f4"],
-            Provider::OneDrive => ["#0364b8", "#0f78d4", "#28a8ea"],
+            // Plain hues of Lyre's own where Lyre draws its own mark.
+            Provider::OneDrive => ["#3b82d6", "#ffffff", "#ffffff"],
             Provider::Dropbox => ["#0061fe", "#0061fe", "#3d8bff"],
-            Provider::WebDav => ["#0082c9", "#2b9bd9", "#5cb8ea"],
-            Provider::Seafile => ["#f08c1d", "#f5a54a", "#f7bd77"],
-            Provider::S3 => ["#e25444", "#7b3a33", "#f58536"],
+            Provider::WebDav => ["#3d6f8e", "#5a8bab", "#c9e6f5"],
+            Provider::Seafile => ["#ff9800", "#ff9800", "#ffb74d"],
+            Provider::S3 => ["#2e8b6e", "#24705a", "#7fd1b4"],
             Provider::Sftp => ["#4a5866", "#6c7a89", "#8e9aa6"],
             Provider::Memory => ["#7a7a7a", "#9a9a9a", "#bababa"],
         }

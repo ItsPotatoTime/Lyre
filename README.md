@@ -321,6 +321,8 @@ DESIGN.md               the visual system, as built
 
 ## License
 
-Lyre is released under the [MIT License](LICENSE). Third-party marks are
-absent: the design language follows Windows 11 Explorer, but no Microsoft asset
-is redistributed here. Icons are drawn in this repository.
+Lyre is released under the [MIT License](LICENSE). The design language follows
+Windows 11 Explorer, but no Microsoft asset is redistributed here, and Lyre's
+icons are drawn in this repository. The one exception is the cloud services'
+logos in [rune-ui/assets/brands](rune-ui/assets/brands/README.md): they are
+their owners' trademarks, under their owners' terms, not the MIT License.

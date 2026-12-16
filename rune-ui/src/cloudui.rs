@@ -3198,38 +3198,82 @@ pub(crate) fn cloud_mark(size: f32) -> El {
     canvas(cloud_shape(c("#3b9bdd"), c("#7cc4ee").alpha(0.6)).view_box(24.0, 24.0)).size(size, size)
 }
 
-/// Each service's mark, drawn from simple shapes in its own colours.
+// The services' own logos, where their brand terms allow an app that works
+// with them to show one (assets/brands/README.md). Drawn as they come: resized,
+// never recoloured or reshaped.
+const GOOGLE_DRIVE_PNG: &[u8] = include_bytes!("../assets/brands/google-drive.png");
+const DROPBOX_SVG: &str = include_str!("../assets/brands/dropbox.svg");
+const SEAFILE_SVG: &str = include_str!("../assets/brands/seafile.svg");
+/// Seafile's colour as Simple Icons gives it; the mark's file carries none.
+const SEAFILE_HEX: &str = "#FF9800";
+
+/// An SVG logo's viewBox size and each path's `d` and `fill`, in order. Only
+/// what the brand files above use: flat filled paths.
+fn svg_paths(svg: &str) -> ([f32; 2], Vec<(&str, Option<&str>)>) {
+    fn attr<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
+        let start = tag.find(&format!(" {name}=\""))? + name.len() + 3;
+        Some(&tag[start..start + tag[start..].find('"')?])
+    }
+    let size = attr(svg, "viewBox")
+        .map(|v| v.split_whitespace().filter_map(|n| n.parse::<f32>().ok()).collect::<Vec<_>>())
+        .filter(|v| v.len() == 4)
+        .map_or([24.0, 24.0], |v| [v[2], v[3]]);
+    let paths = svg
+        .split("<path")
+        .skip(1)
+        .filter_map(|rest| {
+            let tag = &rest[..rest.find('>').unwrap_or(rest.len())];
+            Some((attr(tag, "d")?, attr(tag, "fill")))
+        })
+        .collect();
+    (size, paths)
+}
+
+/// A brand's SVG logo as a vector shape, scaled evenly into a square.
+fn svg_mark(svg: &str, fill: &str, size: f32) -> El {
+    let ([w, h], paths) = svg_paths(svg);
+    let side = w.max(h);
+    let sh = paths.into_iter().fold(Shape::new(), |sh, (d, own)| {
+        sh.fill_path(&rune::shape::Path::from_svg(d), hex(own.unwrap_or(fill)).unwrap_or(Color::BLACK))
+    });
+    canvas(sh.view_box(side, side)).size(size, size)
+}
+
+/// Google's Drive logo, decoded once. Google offers it as a PNG only.
+fn google_drive_logo() -> &'static Image {
+    static LOGO: std::sync::OnceLock<Image> = std::sync::OnceLock::new();
+    LOGO.get_or_init(|| {
+        let logo = image_cache().load(GOOGLE_DRIVE_PNG);
+        let _ = logo.wait();
+        logo
+    })
+}
+
+/// Each service's mark: its own logo where its terms allow, else a plain
+/// shape of Lyre's own for the kind of storage it is.
 pub(crate) fn provider_mark(provider: Provider, size: f32) -> El {
     let [a, b, cc] = provider.colors();
     let (a, b, cc) = (c(a), c(b), c(cc));
     let sh = match provider {
-        Provider::GoogleDrive => Shape::new()
-            .fill(vec![[8.5, 3.0], [12.0, 9.0], [5.0, 21.0], [1.5, 15.0]], a)
-            .fill(vec![[8.5, 3.0], [15.5, 3.0], [22.5, 15.0], [15.5, 15.0]], b)
-            .fill(vec![[5.0, 21.0], [8.5, 15.0], [22.5, 15.0], [19.0, 21.0]], cc),
+        Provider::GoogleDrive => return el().size(size, size).pixels(google_drive_logo().pixels()),
+        Provider::Dropbox => return svg_mark(DROPBOX_SVG, "#0061FE", size),
+        Provider::Seafile => return svg_mark(SEAFILE_SVG, SEAFILE_HEX, size),
+        // A cloud.
         Provider::OneDrive => Shape::new()
-            .fill(circle(9.0, 13.0, 5.0), a)
-            .fill(circle(14.5, 10.0, 6.0), b)
-            .fill(circle(18.5, 15.0, 4.0), cc)
-            .fill(vec![[6.0, 15.0], [19.0, 15.0], [19.0, 19.0], [6.0, 19.0]], cc)
-            .fill(circle(6.0, 16.0, 3.0), cc),
-        Provider::Dropbox => {
-            let diamond = |cx: f32, cy: f32| vec![[cx, cy - 3.6], [cx + 4.6, cy], [cx, cy + 3.6], [cx - 4.6, cy]];
-            Shape::new()
-                .fill(diamond(7.0, 6.5), a)
-                .fill(diamond(17.0, 6.5), a)
-                .fill(diamond(7.0, 13.5), b)
-                .fill(diamond(17.0, 13.5), b)
-                .fill(diamond(12.0, 18.0), cc)
-        }
+            .fill(circle(8.0, 14.0, 5.0), a)
+            .fill(circle(13.5, 10.5, 6.5), a)
+            .fill(circle(18.0, 14.5, 4.5), a)
+            .fill(vec![[8.0, 14.0], [18.0, 14.0], [18.0, 19.0], [8.0, 19.0]], a)
+            .fill(circle(12.5, 9.0, 3.0), b.alpha(0.55)),
+        // A server: two units, each with a light.
         Provider::WebDav => Shape::new()
-            .stroke_with(circle(12.0, 12.0, 5.0), true, 2.6, LineCap::Round, a)
-            .stroke_with(circle(4.5, 12.0, 2.6), true, 2.0, LineCap::Round, b)
-            .stroke_with(circle(19.5, 12.0, 2.6), true, 2.0, LineCap::Round, b),
-        Provider::Seafile => Shape::new()
-            .fill(circle(9.0, 14.0, 6.0), a)
-            .fill(circle(15.5, 11.0, 6.5), b)
-            .fill(circle(15.5, 11.0, 3.0), Color::WHITE.alpha(0.7)),
+            .fill(vec![[3.5, 4.0], [20.5, 4.0], [20.5, 11.0], [3.5, 11.0]], a)
+            .fill(vec![[3.5, 13.0], [20.5, 13.0], [20.5, 20.0], [3.5, 20.0]], b)
+            .fill(circle(7.0, 7.5, 1.2), cc)
+            .fill(circle(7.0, 16.5, 1.2), cc)
+            .line([11.0, 7.5], [17.0, 7.5], 1.4, LineCap::Round, cc.alpha(0.7))
+            .line([11.0, 16.5], [17.0, 16.5], 1.4, LineCap::Round, cc.alpha(0.7)),
+        // A bucket.
         Provider::S3 => Shape::new()
             .fill(vec![[4.0, 6.0], [20.0, 6.0], [17.5, 21.0], [6.5, 21.0]], a)
             .fill(vec![[4.0, 6.0], [20.0, 6.0], [20.0, 8.5], [4.0, 8.5]], b)
@@ -3286,6 +3330,8 @@ pub(crate) fn scene(s: &mut App, which: &str) {
                     mock(Provider::WebDav, "Home server", "you"),
                     Status::Failed("The server did not answer. Check that it is running and reachable.".into()),
                 ),
+                (mock(Provider::Seafile, "Team", "you@example.com"), Status::Connecting),
+                (mock(Provider::S3, "Backups", ""), Status::Connecting),
             ];
             for (account, status) in drives {
                 s.cloud.status.insert(account.id.clone(), status);
@@ -3840,7 +3886,9 @@ mod tests {
         confirm_disable(&mut back, true);
         assert!(back.cloud.syncs.is_empty());
         assert!(here.join("cat.jpg").is_file() && here.join("fish.jpg").is_file());
-        assert_eq!(cloud::sync::load(&back.cloud.sync_dir, &root.id), cloud::sync::State::default());
+        // Its state goes too, even when a pass was still writing it down.
+        let dir = back.cloud.sync_dir.clone();
+        settle(&mut back, |_| cloud::sync::load(&dir, &root.id) == cloud::sync::State::default());
     }
 
     /// A Google document opens its own page, in the account it belongs to,
@@ -3882,6 +3930,22 @@ mod tests {
         assert!(BROWSED.with(|b| b.borrow()[0].starts_with("https://drive.google.com/drive/search?q=Gone")));
         assert!(s.notice.contains("Opened a Drive search"), "{}", s.notice);
         *GOOGLE_TEST.lock().unwrap() = None;
+    }
+
+    /// The services' logos load from the brand files as published: every path
+    /// of each SVG, in its own colour, and Google's PNG at its own size.
+    #[test]
+    fn brand_logos_load_as_published() {
+        let (size, paths) = svg_paths(DROPBOX_SVG);
+        assert_eq!(size, [129.0, 128.0]);
+        assert_eq!(paths.len(), 4);
+        assert!(paths.iter().all(|(d, fill)| d.starts_with('M') && *fill == Some("#0061FE")));
+        let (size, paths) = svg_paths(SEAFILE_SVG);
+        assert_eq!(size, [24.0, 24.0]);
+        assert_eq!(paths.len(), 1);
+        assert_eq!(paths[0].1, None, "Seafile's colour comes from Simple Icons' data");
+        assert!(hex(SEAFILE_HEX).is_some());
+        assert_eq!(google_drive_logo().wait().ok(), Some([128, 128]));
     }
 
     /// A drive file is named and drawn as the same file here would be: by its

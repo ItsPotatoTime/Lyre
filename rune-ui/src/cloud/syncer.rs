@@ -185,6 +185,11 @@ impl Worker {
                         }
                     }
                     self.due.retain(|id, _| roots.iter().any(|r| &r.id == id));
+                    // A sync that was turned off loses its state here, after any pass
+                    // of it has ended and written down what it did, not before.
+                    for gone in self.roots.iter().filter(|o| !roots.iter().any(|r| r.id == o.id)) {
+                        sync::forget(&self.state_dir, &gone.id);
+                    }
                     self.roots = roots;
                     self.accounts = accounts;
                     self.clients = clients;

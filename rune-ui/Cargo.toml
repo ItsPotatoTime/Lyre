@@ -23,6 +23,31 @@ serde_json = "1"
 ureq = { version = "2", features = ["json"] }
 minisign-verify = "0.2"
 semver = "1"
+# Cloud drives: one storage API over Google Drive, OneDrive, Dropbox, WebDAV,
+# Seafile and S3 (SFTP is added below where its backend builds). Only the
+# blocking API is used, on worker threads; it runs on a small tokio runtime.
+opendal = { version = "0.60", default-features = false, features = [
+    "blocking",
+    "executors-tokio",
+    "http-transport-reqwest-rustls",
+    "layers-retry",
+    "layers-timeout",
+    "services-gdrive",
+    "services-onedrive",
+    "services-dropbox",
+    "services-webdav",
+    "services-seafile",
+    "services-s3",
+    "services-memory",
+] }
+tokio = { version = "1", features = ["rt-multi-thread"] }
+# Refresh tokens, passwords and client secrets live in the OS keychain.
+keyring = "4"
+# Sign-in for the OAuth providers: Authorization Code with PKCE.
+oauth2 = { version = "5", default-features = false, features = ["ureq"] }
+[target.'cfg(unix)'.dependencies]
+# OpenDAL's SFTP backend drives the system ssh client and builds on Unix only.
+opendal = { version = "0.60", default-features = false, features = ["services-sftp"] }
 [target.'cfg(target_os = "windows")'.dependencies]
 # The shell's own drag data object and a real IDropSource, so OLE accepts the
 # drag-off-the-window handoff instead of refusing a hand-written vtable.

@@ -1,0 +1,687 @@
+//! File operations on cloud drives: copy and move between any two drives and
+//! between drives and local folders, rename, delete, new folder, and the
+//! download and upload behind opening a cloud file. Each runs on a worker
+//! thread, reports progress and stops when asked.
+
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use super::{Account, CloudMsg, Loc, Provider, SavedClient, Secrets, Sender, describe};
+
+/// One end of a transfer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum End {
+    Local(PathBuf),
+    Cloud(Loc),
+}
+
+impl End {
+    /// Read a path as Lyre's rows carry it.
+    pub fn parse(path: &str) -> End {
+        match Loc::parse(path) {
+            Some(loc) => End::Cloud(loc),
+            None => End::Local(PathBuf::from(path)),
+        }
+    }
+
+    fn name(&self) -> String {
+        match self {
+            End::Local(p) => p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+            End::Cloud(l) => l.name().to_string(),
+        }
+    }
+
+    fn join(&self, name: &str) -> End {
+        match self {
+            End::Local(p) => End::Local(p.join(name)),
+            End::Cloud(l) => End::Cloud(l.join(name)),
+        }
+    }
+}
+
+/// What a cloud job needs to reach the drives.
+#[derive(Clone)]
+pub struct Ctx {
+    pub accounts: Vec<Account>,
+    pub clients: Vec<SavedClient>,
+    pub secrets: Arc<dyn Secrets>,
+}
+
+impl Ctx {
+    fn account(&self, id: &str) -> Result<&Account, String> {
+        self.accounts.iter().find(|a| a.id == id).ok_or_else(|| "That drive is no longer linked.".to_string())
+    }
+
+    fn op(&self, id: &str) -> Result<opendal::blocking::Operator, String> {
+        super::operator(self.account(id)?, self.secrets.as_ref(), &self.clients)
+    }
+}
+
+/// A job for the cloud worker.
+#[derive(Clone, Debug)]
+pub enum Job {
+    /// Copy or move items into a folder. At least one side is a cloud drive.
+    Transfer { sources: Vec<End>, target: End, mv: bool },
+    Delete { items: Vec<Loc> },
+    Rename { from: Loc, to: String },
+    NewFolder { parent: Loc, name: String },
+    /// Fetch a file into the local cache so an app can open it.
+    Download { loc: Loc, to: PathBuf },
+    /// Put a saved cached copy back where it came from.
+    Upload { from: PathBuf, to: Loc },
+}
+
+impl Job {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Job::Transfer { mv: true, .. } => "Moving",
+            Job::Transfer { .. } => "Copying",
+            Job::Delete { .. } => "Deleting",
+            Job::Rename { .. } => "Renaming",
+            Job::NewFolder { .. } => "Creating",
+            Job::Download { .. } => "Downloading",
+            Job::Upload { .. } => "Uploading",
+        }
+    }
+}
+
+/// Progress and outcome of a job.
+#[derive(Clone, Debug)]
+pub enum OpMsg {
+    Progress { name: String, done: usize, total: usize, bytes: u64, total_bytes: u64 },
+    Done {
+        label: &'static str,
+        result: Result<usize, String>,
+        /// Cloud folders whose listing changed, to reload if on screen.
+        touched: Vec<Loc>,
+        /// A downloaded file, ready to be opened.
+        downloaded: Option<(Loc, PathBuf)>,
+    },
+}
+
+/// Whether a delete on this provider can be taken back in the service itself.
+pub fn delete_recoverable(provider: Provider) -> bool {
+    matches!(provider, Provider::GoogleDrive | Provider::OneDrive | Provider::Dropbox | Provider::Seafile)
+}
+
+/// Run a job to its end. Never panics on a bad drive: every failure is
+/// reported in `Done`.
+pub fn run(job: Job, ctx: Ctx, cancel: Arc<AtomicBool>, out: Sender) {
+    let label = job.label();
+    let mut w = Work { ctx, cancel, out: out.clone(), done: 0, total: 0, bytes: 0, total_bytes: 0, touched: Vec::new() };
+    let mut downloaded = None;
+    let result = match job {
+        Job::Transfer { sources, target, mv } => w.transfer(sources, target, mv),
+        Job::Delete { items } => w.delete(items),
+        Job::Rename { from, to } => w.rename(from, &to),
+        Job::NewFolder { parent, name } => w.new_folder(parent, &name),
+        Job::Download { loc, to } => w.download(&loc, &to).map(|()| {
+            downloaded = Some((loc, to));
+            1
+        }),
+        Job::Upload { from, to } => w.upload(&from, to),
+    };
+    out.send(CloudMsg::Op(OpMsg::Done { label, result, touched: w.touched, downloaded }));
+}
+
+struct Work {
+    ctx: Ctx,
+    cancel: Arc<AtomicBool>,
+    out: Sender,
+    done: usize,
+    total: usize,
+    bytes: u64,
+    total_bytes: u64,
+    touched: Vec<Loc>,
+}
+
+const CANCELLED: &str = "Stopped";
+
+impl Work {
+    fn check(&self) -> Result<(), String> {
+        if self.cancel.load(Ordering::Relaxed) { Err(CANCELLED.into()) } else { Ok(()) }
+    }
+
+    fn report(&self, name: &str) {
+        self.out.send(CloudMsg::Op(OpMsg::Progress {
+            name: name.to_string(),
+            done: self.done,
+            total: self.total,
+            bytes: self.bytes,
+            total_bytes: self.total_bytes,
+        }));
+    }
+
+    fn touch(&mut self, loc: Option<Loc>) {
+        if let Some(loc) = loc
+            && !self.touched.contains(&loc)
+        {
+            self.touched.push(loc);
+        }
+    }
+
+    fn is_dir(&self, end: &End) -> Result<bool, String> {
+        match end {
+            End::Local(p) => Ok(p.is_dir()),
+            End::Cloud(l) if l.is_root() => Ok(true),
+            End::Cloud(l) => {
+                let op = self.ctx.op(&l.account)?;
+                if op.stat(&l.dir_path()).is_ok_and(|m| m.is_dir()) {
+                    return Ok(true);
+                }
+                if let Ok(m) = op.stat(&l.path) {
+                    return Ok(m.is_dir());
+                }
+                // Object stores have no folders of their own, only names that
+                // share a prefix: one is a folder when something is listed in it.
+                Ok(op.list(&l.dir_path()).is_ok_and(|items| items.iter().any(|i| i.path() != l.dir_path())))
+            }
+        }
+    }
+
+    fn exists(&self, end: &End) -> Result<bool, String> {
+        match end {
+            End::Local(p) => Ok(p.exists()),
+            End::Cloud(l) => {
+                let op = self.ctx.op(&l.account)?;
+                Ok(op.exists(&l.path).unwrap_or(false) || op.exists(&l.dir_path()).unwrap_or(false))
+            }
+        }
+    }
+
+    /// The name to write under: the source's own, numbered when taken, as a
+    /// paste into a folder that has it already does locally.
+    fn free_name(&self, target: &End, name: &str) -> Result<End, String> {
+        let first = target.join(name);
+        if !self.exists(&first)? {
+            return Ok(first);
+        }
+        let (stem, ext) = match name.rsplit_once('.') {
+            Some((s, e)) if !s.is_empty() => (s.to_string(), format!(".{e}")),
+            _ => (name.to_string(), String::new()),
+        };
+        for n in 2..1000 {
+            let next = target.join(&format!("{stem} ({n}){ext}"));
+            if !self.exists(&next)? {
+                return Ok(next);
+            }
+        }
+        Err(format!("There are too many copies of {name} there already."))
+    }
+
+    fn transfer(&mut self, sources: Vec<End>, target: End, mv: bool) -> Result<usize, String> {
+        if let End::Cloud(t) = &target {
+            self.touch(Some(t.clone()));
+        }
+        self.total = sources.len();
+        self.report("");
+        for src in sources {
+            self.check()?;
+            let name = src.name();
+            if name.is_empty() {
+                return Err("The root of a drive cannot be copied as an item.".into());
+            }
+            // A folder into itself would never end.
+            if let (End::Cloud(s), End::Cloud(t)) = (&src, &target)
+                && s.account == t.account
+                && (t.path == s.path || t.path.starts_with(&format!("{}/", s.path)))
+                && !s.path.is_empty()
+            {
+                return Err(format!("{name} cannot go inside itself."));
+            }
+            let dst = self.free_name(&target, &name)?;
+            if let End::Cloud(s) = &src
+                && mv
+            {
+                self.touch(s.parent());
+            }
+            if mv && self.move_in_place(&src, &dst)? {
+                self.done += 1;
+                self.report(&name);
+                continue;
+            }
+            self.copy_item(&src, &dst)?;
+            if mv {
+                self.check()?;
+                self.remove(&src)?;
+            }
+            self.done += 1;
+            self.report(&name);
+        }
+        Ok(self.done)
+    }
+
+    /// A move within one drive is a rename on the server when it offers one.
+    fn move_in_place(&mut self, src: &End, dst: &End) -> Result<bool, String> {
+        let (End::Cloud(s), End::Cloud(d)) = (src, dst) else { return Ok(false) };
+        if s.account != d.account {
+            return Ok(false);
+        }
+        let op = self.ctx.op(&s.account)?;
+        if !op.info().capability().rename() {
+            return Ok(false);
+        }
+        let dir = self.is_dir(src)?;
+        let (from, to) = if dir { (s.dir_path(), d.dir_path()) } else { (s.path.clone(), d.path.clone()) };
+        match op.rename(&from, &to) {
+            Ok(()) => Ok(true),
+            // A folder rename some services refuse falls back to copy and delete.
+            Err(e) if e.kind() == opendal::ErrorKind::Unsupported || dir => Ok(false),
+            Err(e) => Err(describe(e)),
+        }
+    }
+
+    fn copy_item(&mut self, src: &End, dst: &End) -> Result<(), String> {
+        self.check()?;
+        if self.is_dir(src)? {
+            self.make_dir(dst)?;
+            for child in self.children(src)? {
+                let name = child.name();
+                self.copy_item(&child, &dst.join(&name))?;
+            }
+            return Ok(());
+        }
+        // Server-side copy within one drive moves no bytes through this machine.
+        if let (End::Cloud(s), End::Cloud(d)) = (src, dst)
+            && s.account == d.account
+        {
+            let op = self.ctx.op(&s.account)?;
+            if op.info().capability().copy() {
+                op.copy(&s.path, &d.path).map_err(describe)?;
+                return Ok(());
+            }
+        }
+        self.stream(src, dst)
+    }
+
+    fn children(&self, dir: &End) -> Result<Vec<End>, String> {
+        match dir {
+            End::Local(p) => {
+                let mut out = Vec::new();
+                for e in std::fs::read_dir(p).map_err(|e| e.to_string())? {
+                    out.push(End::Local(e.map_err(|e| e.to_string())?.path()));
+                }
+                Ok(out)
+            }
+            End::Cloud(l) => {
+                let op = self.ctx.op(&l.account)?;
+                Ok(super::list(&op, l)?.into_iter().map(|i| End::Cloud(l.join(&i.name))).collect())
+            }
+        }
+    }
+
+    fn make_dir(&self, dst: &End) -> Result<(), String> {
+        match dst {
+            End::Local(p) => std::fs::create_dir_all(p).map_err(|e| e.to_string()),
+            End::Cloud(l) => self.ctx.op(&l.account)?.create_dir(&l.dir_path()).map_err(describe),
+        }
+    }
+
+    /// Copy a file's bytes from one end to the other, in chunks, so progress
+    /// moves and a stop takes effect between chunks.
+    fn stream(&mut self, src: &End, dst: &End) -> Result<(), String> {
+        let name = src.name();
+        let (mut reader, size): (Box<dyn Read>, u64) = match src {
+            End::Local(p) => {
+                let f = std::fs::File::open(p).map_err(|e| format!("{name}: {e}"))?;
+                let size = f.metadata().map(|m| m.len()).unwrap_or(0);
+                (Box::new(f), size)
+            }
+            End::Cloud(l) => {
+                let op = self.ctx.op(&l.account)?;
+                let meta = op.stat(&l.path).map_err(describe)?;
+                if super::is_google_native(meta.content_type()) {
+                    return Err(format!("{name} is a Google document with no file to copy. Open it in the browser instead."));
+                }
+                let r = op.reader(&l.path).map_err(describe)?.into_std_read(..).map_err(describe)?;
+                (Box::new(r), meta.content_length())
+            }
+        };
+        self.total_bytes += size;
+        let mut writer: Box<dyn WriteClose> = match dst {
+            End::Local(p) => {
+                if let Some(parent) = p.parent() {
+                    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                }
+                Box::new(LocalWrite(std::fs::File::create(p).map_err(|e| format!("{name}: {e}"))?))
+            }
+            End::Cloud(l) => {
+                let op = self.ctx.op(&l.account)?;
+                Box::new(CloudWrite(op.writer(&l.path).map_err(describe)?.into_std_write()))
+            }
+        };
+        let mut buf = vec![0u8; 1 << 20];
+        let mut last = std::time::Instant::now();
+        loop {
+            if let Err(e) = self.check() {
+                drop(writer);
+                self.discard(dst);
+                return Err(e);
+            }
+            let n = reader.read(&mut buf).map_err(|e| format!("{name}: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            writer.write_all(&buf[..n]).map_err(|e| format!("{name}: {e}"))?;
+            self.bytes += n as u64;
+            if last.elapsed() >= std::time::Duration::from_millis(100) {
+                last = std::time::Instant::now();
+                self.report(&name);
+            }
+        }
+        writer.finish().map_err(|e| format!("{name}: {e}"))
+    }
+
+    /// Remove a half-written copy after a stop.
+    fn discard(&self, dst: &End) {
+        match dst {
+            End::Local(p) => {
+                let _ = std::fs::remove_file(p);
+            }
+            End::Cloud(l) => {
+                if let Ok(op) = self.ctx.op(&l.account) {
+                    let _ = op.delete(&l.path);
+                }
+            }
+        }
+    }
+
+    fn remove(&mut self, end: &End) -> Result<(), String> {
+        match end {
+            End::Local(p) if p.is_dir() => std::fs::remove_dir_all(p).map_err(|e| e.to_string()),
+            End::Local(p) => std::fs::remove_file(p).map_err(|e| e.to_string()),
+            End::Cloud(l) => {
+                let op = self.ctx.op(&l.account)?;
+                if self.is_dir(end)? {
+                    let recursive = opendal::options::DeleteOptions { recursive: true, ..Default::default() };
+                    match op.delete_options(&l.dir_path(), recursive) {
+                        // A service that cannot delete a tree in one call has its
+                        // contents removed one by one, deepest first.
+                        Err(e) if e.kind() == opendal::ErrorKind::Unsupported => {
+                            for child in self.children(end)? {
+                                self.remove(&child)?;
+                            }
+                            op.delete(&l.dir_path()).map_err(describe)
+                        }
+                        other => other.map_err(describe),
+                    }
+                } else {
+                    op.delete(&l.path).map_err(describe)
+                }
+            }
+        }
+    }
+
+    fn delete(&mut self, items: Vec<Loc>) -> Result<usize, String> {
+        self.total = items.len();
+        for loc in items {
+            self.check()?;
+            if loc.is_root() {
+                return Err("A drive's root cannot be deleted.".into());
+            }
+            self.touch(loc.parent());
+            self.remove(&End::Cloud(loc.clone()))?;
+            self.done += 1;
+            self.report(loc.name());
+        }
+        Ok(self.done)
+    }
+
+    fn rename(&mut self, from: Loc, to: &str) -> Result<usize, String> {
+        let to = to.trim();
+        if to.is_empty() || to.contains(['/', '\\']) || to == "." || to == ".." {
+            return Err("That name cannot be used.".into());
+        }
+        let parent = from.parent().ok_or("A drive's root has no name to change.")?;
+        let dst = parent.join(to);
+        self.touch(Some(parent));
+        if self.exists(&End::Cloud(dst.clone()))? {
+            return Err(format!("{to} is already there."));
+        }
+        if self.move_in_place(&End::Cloud(from.clone()), &End::Cloud(dst.clone()))? {
+            return Ok(1);
+        }
+        self.copy_item(&End::Cloud(from.clone()), &End::Cloud(dst))?;
+        self.remove(&End::Cloud(from))?;
+        Ok(1)
+    }
+
+    fn new_folder(&mut self, parent: Loc, name: &str) -> Result<usize, String> {
+        let name = name.trim();
+        if name.is_empty() || name.contains(['/', '\\']) {
+            return Err("That name cannot be used.".into());
+        }
+        self.touch(Some(parent.clone()));
+        let End::Cloud(dst) = self.free_name(&End::Cloud(parent), name)? else { unreachable!() };
+        self.make_dir(&End::Cloud(dst))?;
+        Ok(1)
+    }
+
+    fn download(&mut self, loc: &Loc, to: &Path) -> Result<(), String> {
+        self.total = 1;
+        self.stream(&End::Cloud(loc.clone()), &End::Local(to.to_path_buf()))
+    }
+
+    fn upload(&mut self, from: &Path, to: Loc) -> Result<usize, String> {
+        self.total = 1;
+        self.touch(to.parent());
+        self.stream(&End::Local(from.to_path_buf()), &End::Cloud(to))?;
+        Ok(1)
+    }
+}
+
+/// A writer that must be told it is finished, so an upload commits.
+trait WriteClose: Write {
+    fn finish(&mut self) -> std::io::Result<()>;
+}
+
+struct LocalWrite(std::fs::File);
+impl Write for LocalWrite {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.write(b)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
+    }
+}
+impl WriteClose for LocalWrite {
+    fn finish(&mut self) -> std::io::Result<()> {
+        self.0.sync_all()
+    }
+}
+
+struct CloudWrite(opendal::blocking::StdWriter);
+impl Write for CloudWrite {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.write(b)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
+    }
+}
+impl WriteClose for CloudWrite {
+    fn finish(&mut self) -> std::io::Result<()> {
+        self.0.close()
+    }
+}
+
+/// Where an account's opened files are cached: one folder per account, under
+/// the system's cache directory, with the remote path kept beneath it.
+pub fn cache_path(cache_root: &Path, loc: &Loc) -> PathBuf {
+    let mut p = cache_root.join(&loc.account);
+    for part in loc.path.split('/').filter(|s| !s.is_empty()) {
+        p.push(part);
+    }
+    p
+}
+
+/// The system cache directory Lyre keeps cloud copies in.
+pub fn cache_root() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    #[cfg(target_os = "macos")]
+    let base = std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Library/Caches"));
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let base = std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")));
+    base.unwrap_or_else(std::env::temp_dir).join("Lyre").join("cloud")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cloud::{MemorySecrets, memory_drive, new_account_id};
+    use std::collections::BTreeMap;
+
+    fn drive(nick: &str) -> Account {
+        Account {
+            id: format!("mem{}", new_account_id()),
+            provider: Provider::Memory,
+            nickname: nick.into(),
+            email: String::new(),
+            options: BTreeMap::new(),
+        }
+    }
+
+    fn run_job(job: Job, accounts: Vec<Account>) -> (Result<usize, String>, Vec<Loc>, Vec<OpMsg>) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx = Ctx { accounts, clients: Vec::new(), secrets: Arc::new(MemorySecrets::default()) };
+        run(job, ctx, Arc::new(AtomicBool::new(false)), Sender { tx, wake: None });
+        let msgs: Vec<OpMsg> = rx
+            .try_iter()
+            .filter_map(|m| match m {
+                CloudMsg::Op(o) => Some(o),
+                _ => None,
+            })
+            .collect();
+        match msgs.last() {
+            Some(OpMsg::Done { result, touched, .. }) => (result.clone(), touched.clone(), msgs),
+            _ => panic!("no outcome"),
+        }
+    }
+
+    fn names(a: &Account, loc: &Loc) -> Vec<String> {
+        let mut v: Vec<String> = crate::cloud::list(&memory_drive(&a.id), loc).unwrap().into_iter().map(|i| i.name).collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn copies_a_folder_between_two_drives_and_numbers_a_taken_name() {
+        let a = drive("A");
+        let b = drive("B");
+        let op = memory_drive(&a.id);
+        op.write("Trip/day1.jpg", vec![7u8; 3000]).unwrap();
+        op.write("Trip/notes/plan.txt", b"go".to_vec()).unwrap();
+        let src = End::Cloud(Loc::root(&a.id).join("Trip"));
+        let dst = End::Cloud(Loc::root(&b.id));
+        let (r, touched, _) = run_job(Job::Transfer { sources: vec![src.clone()], target: dst.clone(), mv: false }, vec![a.clone(), b.clone()]);
+        assert_eq!(r, Ok(1));
+        assert!(touched.contains(&Loc::root(&b.id)));
+        assert_eq!(names(&b, &Loc::root(&b.id).join("Trip")), vec!["day1.jpg", "notes"]);
+        assert_eq!(memory_drive(&b.id).read("Trip/notes/plan.txt").unwrap().to_vec(), b"go");
+        // The source is untouched by a copy.
+        assert_eq!(names(&a, &Loc::root(&a.id)), vec!["Trip"]);
+        let (r, _, _) = run_job(Job::Transfer { sources: vec![src], target: dst, mv: false }, vec![a, b.clone()]);
+        assert_eq!(r, Ok(1));
+        assert_eq!(names(&b, &Loc::root(&b.id)), vec!["Trip", "Trip (2)"]);
+    }
+
+    #[test]
+    fn moves_from_a_drive_to_a_local_folder_and_back() {
+        let a = drive("A");
+        memory_drive(&a.id).write("report.pdf", b"%PDF".to_vec()).unwrap();
+        let dir = std::env::temp_dir().join(format!("lyre-cloud-ops-{}", new_account_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (r, _, msgs) = run_job(
+            Job::Transfer { sources: vec![End::Cloud(Loc::root(&a.id).join("report.pdf"))], target: End::Local(dir.clone()), mv: true },
+            vec![a.clone()],
+        );
+        assert_eq!(r, Ok(1));
+        assert!(msgs.iter().any(|m| matches!(m, OpMsg::Progress { done: 1, .. })));
+        assert_eq!(std::fs::read(dir.join("report.pdf")).unwrap(), b"%PDF");
+        assert!(names(&a, &Loc::root(&a.id)).is_empty());
+        let (r, _, _) = run_job(
+            Job::Transfer { sources: vec![End::Local(dir.join("report.pdf"))], target: End::Cloud(Loc::root(&a.id)), mv: true },
+            vec![a.clone()],
+        );
+        assert_eq!(r, Ok(1));
+        assert!(!dir.join("report.pdf").exists());
+        assert_eq!(names(&a, &Loc::root(&a.id)), vec!["report.pdf"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn renames_makes_folders_and_deletes() {
+        let a = drive("A");
+        memory_drive(&a.id).write("old.txt", b"x".to_vec()).unwrap();
+        let root = Loc::root(&a.id);
+        assert_eq!(run_job(Job::Rename { from: root.join("old.txt"), to: "new.txt".into() }, vec![a.clone()]).0, Ok(1));
+        assert_eq!(names(&a, &root), vec!["new.txt"]);
+        assert!(run_job(Job::Rename { from: root.join("new.txt"), to: "a/b".into() }, vec![a.clone()]).0.is_err());
+        assert_eq!(run_job(Job::NewFolder { parent: root.clone(), name: "New folder".into() }, vec![a.clone()]).0, Ok(1));
+        assert_eq!(run_job(Job::NewFolder { parent: root.clone(), name: "New folder".into() }, vec![a.clone()]).0, Ok(1));
+        assert_eq!(names(&a, &root), vec!["New folder", "New folder (2)", "new.txt"]);
+        let (r, touched, _) = run_job(Job::Delete { items: vec![root.join("new.txt"), root.join("New folder")] }, vec![a.clone()]);
+        assert_eq!(r, Ok(2));
+        assert_eq!(touched, vec![root.clone()]);
+        assert_eq!(names(&a, &root), vec!["New folder (2)"]);
+        assert!(run_job(Job::Delete { items: vec![root.clone()] }, vec![a]).0.is_err());
+    }
+
+    #[test]
+    fn a_folder_cannot_be_copied_into_itself() {
+        let a = drive("A");
+        memory_drive(&a.id).write("P/x.txt", b"x".to_vec()).unwrap();
+        let p = Loc::root(&a.id).join("P");
+        let r = run_job(Job::Transfer { sources: vec![End::Cloud(p.clone())], target: End::Cloud(p.join("Q")), mv: false }, vec![a]).0;
+        assert!(r.unwrap_err().contains("inside itself"));
+    }
+
+    #[test]
+    fn downloads_and_uploads_through_the_cache() {
+        let a = drive("A");
+        memory_drive(&a.id).write("Docs/letter.docx", b"v1".to_vec()).unwrap();
+        let loc = Loc::root(&a.id).join("Docs/letter.docx");
+        let cache = std::env::temp_dir().join(format!("lyre-cloud-cache-{}", new_account_id()));
+        let to = cache_path(&cache, &loc);
+        assert!(to.ends_with(Path::new(&a.id).join("Docs").join("letter.docx")));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx = Ctx { accounts: vec![a.clone()], clients: Vec::new(), secrets: Arc::new(MemorySecrets::default()) };
+        run(Job::Download { loc: loc.clone(), to: to.clone() }, ctx.clone(), Arc::new(AtomicBool::new(false)), Sender { tx: tx.clone(), wake: None });
+        let got = rx.try_iter().find_map(|m| match m {
+            CloudMsg::Op(OpMsg::Done { downloaded, .. }) => downloaded,
+            _ => None,
+        });
+        assert_eq!(got, Some((loc.clone(), to.clone())));
+        assert_eq!(std::fs::read(&to).unwrap(), b"v1");
+        std::fs::write(&to, b"v2 edited").unwrap();
+        run(Job::Upload { from: to.clone(), to: loc.clone() }, ctx, Arc::new(AtomicBool::new(false)), Sender { tx, wake: None });
+        assert_eq!(memory_drive(&a.id).read(&loc.path).unwrap().to_vec(), b"v2 edited");
+        let _ = std::fs::remove_dir_all(cache);
+    }
+
+    #[test]
+    fn a_stopped_job_says_so() {
+        let a = drive("A");
+        memory_drive(&a.id).write("big.bin", vec![0u8; 10]).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx = Ctx { accounts: vec![a.clone()], clients: Vec::new(), secrets: Arc::new(MemorySecrets::default()) };
+        let dir = std::env::temp_dir().join(format!("lyre-cloud-stop-{}", new_account_id()));
+        run(
+            Job::Transfer { sources: vec![End::Cloud(Loc::root(&a.id).join("big.bin"))], target: End::Local(dir.clone()), mv: false },
+            ctx,
+            Arc::new(AtomicBool::new(true)),
+            Sender { tx, wake: None },
+        );
+        let r = rx.try_iter().find_map(|m| match m {
+            CloudMsg::Op(OpMsg::Done { result, .. }) => Some(result),
+            _ => None,
+        });
+        assert_eq!(r, Some(Err(CANCELLED.to_string())));
+        assert!(!dir.join("big.bin").exists());
+    }
+}

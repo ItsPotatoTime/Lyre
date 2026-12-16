@@ -64,6 +64,11 @@ Rune's own GPU renderer, with no webview and no JavaScript in the shipped app.
   removable volume can be ejected without unplugging it, and folders can be
   pinned to Quick access. A stick plugged in while the window is open appears on
   its own.
+- **Cloud drives.** Google Drive, OneDrive, Dropbox, WebDAV and Nextcloud,
+  Seafile, S3-compatible storage and SFTP, as many accounts as you like, each
+  with its own nickname. Browse them like folders, copy and move between drives
+  and this computer, open a file in its app and have the save go back up.
+  Secrets stay in the system keychain. [Setup and details](docs/cloud.md)
 - **Hidden and protected items.** Two switches, because Explorer has two: hidden
   entries are drawn dimmed so you can tell what they are, and the system's own
   entries stay out of the listing until asked for.
@@ -256,6 +261,9 @@ Platform differences are real and are described in
   in "Customize context menu", and every one starts off until switched on there.
   Linux and macOS show only Lyre's own items.
   [Platform detail](docs/platforms.md#context-menu-items-from-other-programs)
+- Cloud drives work on Windows and Linux; macOS is untested. SFTP drives are
+  offered on Linux and macOS only, because the library behind them reaches SSH
+  servers through a Unix control socket. [Details](docs/cloud.md#platforms)
 - Dragging out and dropping back in are implemented directly against the shell,
   in `rune-ui/src/osdrag.rs`, which supplies the shell's own data object and a
   real drop target rather than patching a webview. Sources that offer only
@@ -301,10 +309,12 @@ rune-ui/
   src/updates.rs        updates from Lyre's own releases, signature checked
   src/frame.rs          per-platform window behaviour
   src/volumes.rs        drives and mounts
+  src/cloud/            cloud accounts, keychain, OAuth sign-in, drive operations
+  src/cloudui.rs        the Cloud page, the add dialog, remote folders
   src/imagery.rs        shell icons and decoded previews
 packaging/              installers, icons, desktop entry, AppRun
 scripts/                dev:rune, buildit, release signing
-docs/                   performance, platforms, updates, behaviour, install
+docs/                   performance, platforms, updates, behaviour, install, cloud
 PRODUCT.md              who this is for and what it is
 DESIGN.md               the visual system, as built
 ```

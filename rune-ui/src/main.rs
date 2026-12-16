@@ -32,6 +32,8 @@ use rune::{
     Transition, Tx, WindowOptions, WindowSpec, canvas, col, el, row, run_windows, text, text_input,
 };
 
+mod cloud;
+mod cloudui;
 mod defaultmanager;
 mod fileops;
 mod frame;
@@ -362,7 +364,7 @@ pub(crate) struct Entry {
     fixture_size: String,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum View {
     /// The landing page: recent files and favorites. A place rather than a
     /// folder, so it has no parent and nothing on disk to scan.
@@ -373,6 +375,10 @@ enum View {
     Gallery,
     /// The platform's Recycle Bin, listed from its own records.
     RecycleBin,
+    /// The linked cloud drives, as cards.
+    Cloud,
+    /// A folder inside a cloud drive. `root` holds its `cloud://` address.
+    Remote,
 }
 
 /// Which place a window is showing.
@@ -393,7 +399,8 @@ enum Place {
     Music,
     Videos,
     ThisPc,
-    Network,
+    /// Cloud drives. It took Network's row, and its index.
+    Cloud,
     RecycleBin,
     /// A folder that is none of the built-in places: a pinned folder, or any
     /// folder reached through one.
@@ -414,7 +421,7 @@ impl Place {
             Place::Music => 7,
             Place::Videos => 8,
             Place::ThisPc => 9,
-            Place::Network => 10,
+            Place::Cloud => 10,
             // Appended: stored hidden_places are raw indices and must not shift.
             Place::RecycleBin => 11,
             Place::Folder => usize::MAX,
@@ -506,6 +513,8 @@ enum CtxScope {
     Favorite,
     Pinned,
     Volume,
+    /// A drive card on the Cloud page; the target is its index.
+    Cloud,
 }
 
 /// The one open menu: a command-bar flyout or a right-click context menu.
@@ -760,7 +769,7 @@ fn apply_osdrop(tx: &mut Tx, at: (f32, f32), paths: Vec<PathBuf>) {
             .map(|p| parse_drop_target(s, p.path()))
             .unwrap_or_default();
         let target = target.or_else(|| {
-            matches!(s.view, View::Files | View::Gallery).then_some(DropTarget::Background)
+            matches!(s.view, View::Files | View::Gallery | View::Remote).then_some(DropTarget::Background)
         });
         if std::env::var_os("LYRE_TRACE").is_some() {
             eprintln!("[drop] pick path={picked_path:?} target={target:?}");
@@ -787,7 +796,7 @@ fn apply_osdrop(tx: &mut Tx, at: (f32, f32), paths: Vec<PathBuf>) {
 /// anything from outside copies, as the old app did.
 fn take_drop(s: &mut App, target: Option<DropTarget>, files: &[PathBuf], tx: &mut Tx) {
     let target = match target {
-        Some(DropTarget::Background) if !matches!(s.view, View::Files | View::Gallery) => None,
+        Some(DropTarget::Background) if !matches!(s.view, View::Files | View::Gallery | View::Remote) => None,
         other => other,
     };
     let Some(tp) = drop_target_path(s, target.as_ref()) else { return };
@@ -846,7 +855,7 @@ fn drag_preview(s: &App, ei: usize) -> Option<osdrag::DragPreview> {
 fn os_drag_source(el: El, ei: usize) -> El {
     let el = if cfg!(target_os = "macos") { os_drag_out(el, ei) } else { el };
     el.on_drop_files(move |s: &mut App, files, tx: &mut Tx| {
-        if !matches!(s.view, View::Files | View::Gallery) {
+        if !matches!(s.view, View::Files | View::Gallery | View::Remote) {
             return;
         }
         let target = if s.searching {
@@ -869,6 +878,10 @@ fn os_drag_source(el: El, ei: usize) -> El {
 fn os_drag_out(el: El, ei: usize) -> El {
     el.drag_out(move |s: &App| {
         let mut item = rune::DragItem::new();
+        // A drive item has no file on this computer for another app to take.
+        if drag_paths(s, ei).iter().any(|p| cloudui::is_cloud_path(p)) {
+            return None;
+        }
         for p in drag_paths(s, ei) {
             item = item.file(p);
         }
@@ -1206,6 +1219,8 @@ struct App {
     /// Set when this window is another app's Open, Save or Select Folder
     /// dialog: the picker bar's state. The request itself is in `picker`.
     pick: Option<Pick>,
+    /// Linked cloud drives, the add dialog and remote folders.
+    cloud: cloudui::CloudState,
 }
 
 /// The picker bar: the name box, the file type showing, and a pending
@@ -1664,6 +1679,7 @@ fn place_of(view: View, root: &Path) -> Place {
         View::ThisPc => Place::ThisPc,
         View::Gallery => Place::Gallery,
         View::RecycleBin => Place::RecycleBin,
+        View::Cloud | View::Remote => Place::Cloud,
         View::Files => {
             let Some(home) = home_dir() else { return Place::Folder };
             if same_path(root, &home) {
@@ -1804,6 +1820,7 @@ fn import_legacy_library() {
 /// touching the settings a person actually uses.
 fn load_prefs_from(s: &mut App, id: &str) {
     let prefs = rune::prefs::Prefs::open(id);
+    (s.cloud.accounts, s.cloud.clients) = cloud::load_accounts(&prefs);
     let mut stored_dark = None;
     if let Some((sort, sort_desc, preview, mode, compact, filter, group, nav, hidden, dark)) =
         prefs.get::<(u8, bool, bool, u8, bool, u8, bool, bool, bool, bool)>("settings")
@@ -1986,6 +2003,7 @@ fn persist_to(s: &App, id: &str) {
     // Lyre-only "Open with" defaults, which older builds kept per extension on
     // Windows, are gone: the system's own default wins.
     let _ = prefs.remove("openwith_defaults");
+    cloud::save_accounts(&mut prefs, &s.cloud.accounts, &s.cloud.clients);
 }
 
 /// A cheap fingerprint of everything persisted, so poll saves only on change.
@@ -2029,7 +2047,7 @@ fn prefs_signature(s: &App) -> String {
         custom.fx_frosted,
         custom.fx_shadows,
         custom.fx_borders,
-    )
+    ) + &format!("|{:?}|{:?}", s.cloud.accounts, s.cloud.clients)
 }
 
 fn is_favorite(s: &App, path: &str) -> bool {
@@ -2298,7 +2316,7 @@ fn refresh_visible(s: &mut App) {
     // day each entry was modified when asked, sorting by date so days stay whole.
     if s.keep_order {
         // authored groups already set by the fixture
-    } else if s.group_by_date && s.view == View::Files {
+    } else if s.group_by_date && matches!(s.view, View::Files | View::Remote) {
         let day_key = |e: &Entry| -> String {
             if let Some(secs) = e.modified_at {
                 metadata::format_local_date(secs)
@@ -2512,6 +2530,7 @@ fn poll(s: &mut App, _t: f64, tx: &mut Tx) -> bool {
         tx.wake_after(std::time::Duration::from_millis(60));
     }
     changed |= drain_scan(s);
+    changed |= cloudui::drain(s, tx);
     let mut bin_answer = None;
     if let Some(rx) = &s.bin_rx {
         while let Ok(items) = rx.try_recv() {
@@ -2797,6 +2816,11 @@ fn restore(s: &mut App, spot: Spot) {
             Some(pictures) => show_gallery(s, pictures),
             None => s.notice = "Pictures is not available here".into(),
         },
+        View::Cloud => cloudui::show_cloud(s),
+        View::Remote => match cloud::Loc::parse(&spot.root.to_string_lossy()) {
+            Some(loc) => cloudui::show_remote(s, loc),
+            None => cloudui::show_cloud(s),
+        },
     }
 }
 
@@ -2845,6 +2869,10 @@ fn set_location(s: &mut App, path: PathBuf) {
 
 fn go(s: &mut App, path: PathBuf) {
     s.menu = None;
+    // A drive, or a folder inside one, is read by its worker rather than from disk.
+    if let Some(loc) = cloud::Loc::parse(&path.to_string_lossy()) {
+        return cloudui::go_remote(s, loc);
+    }
     // Quick Access and This PC keep the last real root behind them, so a return
     // to that same folder must still reload; only a no-op while already showing
     // it as a file list.
@@ -3033,10 +3061,16 @@ fn go_forward(s: &mut App) -> bool {
 /// at all. This PC offered Up to `C:\Users\<name>` because it was sitting on
 /// the home folder it had replaced.
 fn can_go_up(s: &App) -> bool {
+    if s.view == View::Remote {
+        return true;
+    }
     matches!(s.view, View::Files | View::Gallery) && s.root.parent().is_some()
 }
 
 fn go_up(s: &mut App) {
+    if s.view == View::Remote {
+        return cloudui::go_up(s);
+    }
     let parent = can_go_up(s).then(|| s.root.parent()).flatten().map(Path::to_path_buf);
     match parent {
         Some(parent) => go(s, parent),
@@ -3050,7 +3084,7 @@ fn navigate(s: &mut App, index: usize) {
         0 => open_home(s),
         2 => open_quick_access(s),
         9 => open_this_pc(s),
-        10 => s.notice = "Network browsing is not implemented in this slice".into(),
+        10 => cloudui::open_cloud(s),
         11 => open_recycle_bin(s),
         1 => go_gallery(s),
         i => {
@@ -3572,6 +3606,7 @@ fn init() -> App {
         tabs: Vec::new(),
         active_tab: 0,
         pick: picker::request().map(Pick::new),
+        cloud: cloudui::CloudState::new(),
     };
     load_prefs(&mut app);
     if start_quick_access {
@@ -4379,6 +4414,9 @@ fn icon_key(e: &Entry) -> String {
 /// the extraction on the icon worker and draws the glyph meanwhile; `poll`
 /// drains the answer and the rebuilt row swaps the glyph for the real icon.
 fn entry_icon(s: &App, e: &Entry, p: Paint, size: f32) -> El {
+    if cloud::is_cloud(&e.path) {
+        return file_glyph(e, p, size);
+    }
     let key = icon_key(e);
     let pixels = {
         let mut cache = s.icon_cache.borrow_mut();
@@ -4632,6 +4670,7 @@ fn place_glyph(index: usize, size: f32) -> El {
             .line([10.0, 11.0], [10.0, 17.0], 1.4, LineCap::Round, c("#8a939e"))
             .line([14.0, 11.0], [14.0, 17.0], 1.4, LineCap::Round, c("#8a939e"))
             .line([12.0, 3.0], [12.0, 6.0], 1.6, LineCap::Round, c("#3b9bdd")),
+        10 => cloudui::cloud_shape(c("#3b9bdd"), c("#7cc4ee").alpha(0.6)),
         8 => Shape::new()
             .fill(vec![[2.0, 4.0], [22.0, 4.0], [22.0, 20.0], [2.0, 20.0]], c("#8b5cf6"))
             .fill(vec![[4.0, 6.0], [7.0, 6.0], [7.0, 8.0], [4.0, 8.0]], c("#c4a8f8"))
@@ -4706,7 +4745,7 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
     s.laid_out_window.set(s.rect_window.get());
     // The thumb is a window-level overlay driven by the Files viewport; when
     // that viewport is not mounted nothing refreshes it, so hide it here.
-    if s.view != View::Files {
+    if !matches!(s.view, View::Files | View::Remote) {
         s.scroll_vis.set(0.0);
     }
     col()
@@ -4744,6 +4783,7 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
         .child(custom_colors_overlay(s, p))
         .child(customize_dialog(s, p))
         .child(dialog_overlay(s, p))
+        .child(cloudui::overlay(s, p))
 }
 
 /// The drawn scrollbar thumb. Its rect and visibility arrive from the scroll
@@ -4961,6 +5001,8 @@ fn crumb_segments(s: &App) -> Vec<(String, PathBuf)> {
         View::ThisPc => return vec![("This PC".into(), PathBuf::new())],
         View::Gallery => return vec![("Gallery".into(), s.root.clone())],
         View::RecycleBin => return vec![("Recycle Bin".into(), PathBuf::new())],
+        View::Cloud => return vec![("Cloud".into(), PathBuf::new())],
+        View::Remote => return cloudui::crumbs(s),
         View::Files => {}
     }
     use std::path::Component;
@@ -4999,7 +5041,9 @@ fn open_crumb(s: &mut App, path: PathBuf) {
         View::ThisPc => navigate(s, 9),
         View::Gallery => go_gallery(s),
         View::RecycleBin => open_recycle_bin(s),
-        View::Files => go(s, path),
+        View::Cloud => cloudui::open_cloud(s),
+        View::Remote if path.as_os_str().is_empty() => cloudui::open_cloud(s),
+        View::Files | View::Remote => go(s, path),
     }
 }
 
@@ -5010,7 +5054,7 @@ fn begin_address_edit(s: &mut App) {
         return;
     }
     let draft = match s.view {
-        View::Files | View::Gallery => s.root.to_string_lossy().into_owned(),
+        View::Files | View::Gallery | View::Remote => s.root.to_string_lossy().into_owned(),
         _ => String::new(),
     };
     let mut edit = TextEdit::new(draft);
@@ -5037,7 +5081,11 @@ fn commit_address(s: &mut App) {
         "quick access" | "quickaccess" => return open_quick_access(s),
         "this pc" | "thispc" => return navigate(s, 9),
         "gallery" => return go_gallery(s),
+        "cloud" => return cloudui::open_cloud(s),
         _ => {}
+    }
+    if cloud::is_cloud(&draft) {
+        return go(s, PathBuf::from(&draft));
     }
     let path = if let Some(rest) = draft.strip_prefix('~') {
         match home_dir() {
@@ -5586,7 +5634,7 @@ fn context_shell_target(s: &App) -> Option<shellmenu::Target> {
     match &s.menu {
         Some(Menu::Context { scope: CtxScope::Item, target, .. }) => {
             let paths = context_paths(s, *target);
-            (!paths.is_empty()).then_some(shellmenu::Target {
+            (!paths.is_empty() && !paths.iter().any(|p| cloud::is_cloud(p))).then_some(shellmenu::Target {
                 paths,
                 background: false,
             })
@@ -6258,6 +6306,9 @@ fn menu_overlay(s: &App, p: Paint) -> El {
                     };
                     let is_dir = entry.map(|e| e.is_dir).unwrap_or(false);
                     let path = entry.map(|e| e.path.clone()).unwrap_or_default();
+                    // A drive item has no file here for other apps, the shell or
+                    // the Properties reader to look at.
+                    let remote = cloud::is_cloud(&path);
                     if menu_visible(s, "open") {
                         let open = path.clone();
                         let open_label = if is_dir { "Open" } else { "Open with default app" };
@@ -6274,7 +6325,7 @@ fn menu_overlay(s: &App, p: Paint) -> El {
                             rows.push(menu_item(p, "Open in new tab", None, None, true));
                             h += MENU_ROW_H;
                         }
-                    } else if menu_visible(s, "open-with") {
+                    } else if !remote && menu_visible(s, "open-with") {
                         // A cascade, as Explorer's: hovering the row lists the
                         // apps beside the menu (see `openwith_overlay`).
                         let menu_at = (ax, ay);
@@ -6343,7 +6394,7 @@ fn menu_overlay(s: &App, p: Paint) -> El {
                         );
                         h += MENU_ROW_H;
                     }
-                    if !is_dir && wallpaper::can_set(&path) && menu_visible(s, "wallpaper") {
+                    if !remote && !is_dir && wallpaper::can_set(&path) && menu_visible(s, "wallpaper") {
                         let picture = path.clone();
                         rows.push(
                             menu_item(p, "Set as wallpaper", Some(Ico::SetBackground), None, false).on_press(
@@ -6386,16 +6437,18 @@ fn menu_overlay(s: &App, p: Paint) -> El {
                             h += MENU_ROW_H;
                         }
                     }
-                    let shell_target = shellmenu::Target {
-                        paths: context_paths(s, target),
-                        background: false,
-                    };
-                    let (shell_rows, shell_h) = shell_menu_rows(s, p, &shell_target);
-                    rows.extend(shell_rows);
-                    h += shell_h;
+                    if !remote {
+                        let shell_target = shellmenu::Target {
+                            paths: context_paths(s, target),
+                            background: false,
+                        };
+                        let (shell_rows, shell_h) = shell_menu_rows(s, p, &shell_target);
+                        rows.extend(shell_rows);
+                        h += shell_h;
+                    }
                     rows.push(menu_sep(p));
                     h += 9.0;
-                    if menu_visible(s, "properties") {
+                    if !remote && menu_visible(s, "properties") {
                         rows.push(
                             menu_item(p, "Properties", Some(Ico::Info), None, false).on_press(move |s: &mut App| {
                                 let entry = if s.searching {
@@ -6513,13 +6566,15 @@ fn menu_overlay(s: &App, p: Paint) -> El {
                         h += MENU_ROW_H;
                     }
                     let root = s.root.to_string_lossy().into_owned();
-                    let shell_target = shellmenu::Target {
-                        paths: vec![root.clone()],
-                        background: true,
-                    };
-                    let (shell_rows, shell_h) = shell_menu_rows(s, p, &shell_target);
-                    rows.extend(shell_rows);
-                    h += shell_h;
+                    if !cloud::is_cloud(&root) {
+                        let shell_target = shellmenu::Target {
+                            paths: vec![root.clone()],
+                            background: true,
+                        };
+                        let (shell_rows, shell_h) = shell_menu_rows(s, p, &shell_target);
+                        rows.extend(shell_rows);
+                        h += shell_h;
+                    }
                     rows.push(
                         menu_item(p, "Customize context menu…", Some(Ico::More), None, false).on_press(|s: &mut App| {
                             open_customize(s, None, MenuScope::Background);
@@ -6638,6 +6693,7 @@ fn menu_overlay(s: &App, p: Paint) -> El {
                     );
                     h += MENU_ROW_H;
                 }
+                CtxScope::Cloud => cloudui::drive_menu(s, p, target, &mut rows, &mut h),
                 CtxScope::Volume => {
                     if let Some(volume) = s.volumes.get(target).cloned() {
                         rows.push(
@@ -8120,6 +8176,9 @@ fn dialog_overlay(s: &App, p: Paint) -> El {
             let plural = if n == 1 { "" } else { "s" };
             let (title, msg) = if *permanent {
                 ("Permanently delete?", format!("Permanently delete {n} item{plural}? This cannot be undone."))
+            } else if paths.iter().any(|p| cloudui::is_cloud_path(p)) {
+                let bin = cloudui::trash_name(s, paths);
+                ("Delete from the drive?", format!("Move {n} item{plural} to {bin}? You can restore it there."))
             } else {
                 ("Move to trash?", format!("Move {n} item{plural} to the trash? You can restore it later."))
             };
@@ -8714,7 +8773,7 @@ fn rail_leaf(p: Paint, label: &str, path: Option<&str>, volume: Option<usize>) -
 fn pinned_item(s: &App, p: Paint, owner: Option<usize>, pi: usize, path: &str) -> El {
     let active = owner == Some(pi);
     let ink = if active { p.text } else { p.secondary };
-    let name = path_name(path);
+    let name = if cloud::is_cloud(path) { cloudui::display_name(s, path) } else { path_name(path) };
     let open = path.to_string();
     let mut item = row()
         .key(format!("pinned-{pi}"))
@@ -8733,7 +8792,7 @@ fn pinned_item(s: &App, p: Paint, owner: Option<usize>, pi: usize, path: &str) -
         .motion(Spring::NONE)
         .instant_changes()
         .child(el().w(9.0))
-        .child(folder(16.0, "#ffd66b", "#f0b232", "#d89427", None, p))
+        .child(cloudui::pin_glyph(s, path, 16.0).unwrap_or_else(|| folder(16.0, "#ffd66b", "#f0b232", "#d89427", None, p)))
         .child(text(name.as_str()).font(ROW_TEXT).color(ink).grow(1.0).min_w(0.0).truncate())
         .child(ico(p, Ico::Pin, 10.0, p.tertiary));
     if active {
@@ -8808,9 +8867,15 @@ fn nav_rail(s: &App, p: Paint) -> El {
             rail = rail.child(rail_leaf(p, &title, Some(&path), Some(index)));
         }
     }
-    rail = rail.child(rail_item(s, p, current, Place::Network.index(), "Network", true, false));
+    rail = rail.child(rail_item(s, p, current, Place::Cloud.index(), "Cloud", true, false));
     if s.rail_open.contains(&10) {
-        rail = rail.child(rail_leaf(p, "Network browsing is not implemented", None, None));
+        if s.cloud.accounts.is_empty() {
+            rail = rail.child(rail_leaf(p, "No cloud drives yet", None, None));
+        }
+        for account in &s.cloud.accounts {
+            let uri = cloud::Loc::root(&account.id).to_uri();
+            rail = rail.child(rail_leaf(p, &account.title(), Some(&uri), None));
+        }
     }
     // The bin is a permanent place, like Quick Access: it has no folder on disk
     // and cannot be hidden away with the six ordinary folders.
@@ -9082,7 +9147,7 @@ fn focus_row(s: &App) -> usize {
 fn grid_columns(s: &App) -> usize {
     let (item_w, pad_x, gap) = if s.view == View::Gallery {
         (148.0_f32, 32.0_f32, 4.0_f32)
-    } else if s.view == View::Files {
+    } else if matches!(s.view, View::Files | View::Remote) {
         match s.mode {
             Mode::Grid => (106.0, 32.0, 8.0),
             Mode::List => (230.0, 24.0, 2.0),
@@ -9278,7 +9343,7 @@ fn tab_drop_path(s: &App, index: usize) -> Option<PathBuf> {
         let tab = s.tabs.get(index)?;
         (tab.view, tab.root.as_path())
     };
-    (view == View::Files && !root.as_os_str().is_empty()).then(|| root.to_path_buf())
+    (matches!(view, View::Files | View::Remote) && !root.as_os_str().is_empty()).then(|| root.to_path_buf())
 }
 
 fn drop_target_path(s: &App, target: Option<&DropTarget>) -> Option<PathBuf> {
@@ -9286,7 +9351,7 @@ fn drop_target_path(s: &App, target: Option<&DropTarget>) -> Option<PathBuf> {
         Some(DropTarget::Folder(p)) => Some(p.clone()),
         Some(DropTarget::Tab(i)) => tab_drop_path(s, *i),
         Some(DropTarget::Background) => {
-            (matches!(s.view, View::Files | View::Gallery) && !s.root.as_os_str().is_empty())
+            (matches!(s.view, View::Files | View::Gallery | View::Remote) && !s.root.as_os_str().is_empty())
                 .then(|| s.root.clone())
         }
         None => None,
@@ -9297,7 +9362,7 @@ fn drop_target_path(s: &App, target: Option<&DropTarget>) -> Option<PathBuf> {
 /// Shift inverts whichever the volumes decided.
 fn drop_mode(s: &App, paths: &[String], target: Option<&DropTarget>, shift: bool) -> fileops::Mode {
     let base = match drop_target_path(s, target) {
-        Some(tp) if same_volume(s, paths, &tp) => fileops::Mode::Cut,
+        Some(tp) if cloudui::same_drive(paths, &tp).unwrap_or_else(|| same_volume(s, paths, &tp)) => fileops::Mode::Cut,
         Some(_) => fileops::Mode::Copy,
         None => fileops::Mode::Cut,
     };
@@ -9311,7 +9376,7 @@ fn drop_mode(s: &App, paths: &[String], target: Option<&DropTarget>, shift: bool
 }
 
 fn entry_drop_target(s: &App, i: usize) -> Option<(String, Option<DropTarget>)> {
-    if i >= display_len(s) || !matches!(s.view, View::Files | View::Gallery) {
+    if i >= display_len(s) || !matches!(s.view, View::Files | View::Gallery | View::Remote) {
         return None;
     }
     let (_, e) = display_entry(s, i);
@@ -9334,7 +9399,7 @@ fn parse_drop_target(s: &App, path: &str) -> (String, Option<DropTarget>) {
             s.entries.iter().find(|e| e.path == entry_path)
         };
         if let Some(e) = found {
-            if matches!(s.view, View::Files | View::Gallery) && e.is_dir {
+            if matches!(s.view, View::Files | View::Gallery | View::Remote) && e.is_dir {
                 return (format!("row:{}", e.path), Some(DropTarget::Folder(PathBuf::from(&e.path))));
             }
             return (String::new(), None);
@@ -9471,7 +9536,9 @@ fn row_drag(s: &mut App, rect_i: usize, ei: usize, d: &mut rune::Drag, tx: &mut 
             // Leaving the window hands the same gesture to the OS, so it can
             // finish in a browser or another app without a second drag.
             #[cfg(target_os = "windows")]
-            if let Some(dr) = &s.drag {
+            if let Some(dr) = &s.drag
+                && !dr.paths.iter().any(|p| cloud::is_cloud(p))
+            {
                 let w = s.rect_window.get();
                 if at.0 < w[0] || at.0 > w[0] + w[2] || at.1 < w[1] || at.1 > w[1] + w[3] {
                     let paths: Vec<PathBuf> = dr.paths.iter().map(PathBuf::from).collect();
@@ -9508,7 +9575,7 @@ fn row_drag(s: &mut App, rect_i: usize, ei: usize, d: &mut rune::Drag, tx: &mut 
                 // the header, the empty space below the rows — means the
                 // folder on screen, as a drop on Explorer's background does.
                 if target.is_none()
-                    && matches!(s.view, View::Files | View::Gallery)
+                    && matches!(s.view, View::Files | View::Gallery | View::Remote)
                     && picked_path
                         .as_deref()
                         .is_some_and(|p| p.contains("list-area") || p.contains("/rows"))
@@ -9753,7 +9820,7 @@ fn start_search(s: &mut App, query: String) {
         path: s.root.to_string_lossy().into_owned(),
         local: s.entries.clone(),
         query: query.clone(),
-        recursive: true,
+        recursive: s.view != View::Remote,
         show_hidden: s.show_hidden,
         show_protected: s.show_protected,
         // A walk from earlier in this search session answers without disk reads.
@@ -9888,7 +9955,7 @@ fn clear_search(s: &mut App) {
 /// narrow it by name. Only a folder has it; search results and the other pages
 /// keep jumping to a name instead.
 fn quick_filter_active(s: &App) -> bool {
-    !s.quick_filter.is_empty() && s.view == View::Files && !s.searching
+    !s.quick_filter.is_empty() && matches!(s.view, View::Files | View::Remote) && !s.searching
 }
 
 /// The filter folded to lower case one character at a time, the way
@@ -10546,8 +10613,9 @@ fn step_moved(pairs: Vec<(PathBuf, PathBuf)>, back: bool) -> Stepped {
 fn entries_actionable(s: &App) -> bool {
     match s.view {
         View::Files | View::Gallery => true,
+        View::Remote => true,
         View::QuickAccess => s.quick_access_tab == 0,
-        View::ThisPc | View::RecycleBin => false,
+        View::ThisPc | View::RecycleBin | View::Cloud => false,
     }
 }
 
@@ -10557,7 +10625,10 @@ fn copy_selection(s: &mut App) {
     }
     let paths = selected_paths(s);
     if !paths.is_empty() {
-        s.os_clipboard = Some(paths.clone());
+        // A drive item has no file here for another app to paste.
+        if !paths.iter().any(|p| cloudui::is_cloud_path(p)) {
+            s.os_clipboard = Some(paths.clone());
+        }
         s.clipboard = Some((paths, fileops::Mode::Copy));
         s.notice = "Copied to clipboard".into();
     }
@@ -10569,7 +10640,10 @@ fn cut_selection(s: &mut App) {
     }
     let paths = selected_paths(s);
     if !paths.is_empty() {
-        s.os_clipboard = Some(paths.clone());
+        // A drive item has no file here for another app to paste.
+        if !paths.iter().any(|p| cloudui::is_cloud_path(p)) {
+            s.os_clipboard = Some(paths.clone());
+        }
         s.clipboard = Some((paths, fileops::Mode::Cut));
         s.notice = "Cut to clipboard".into();
     }
@@ -10581,7 +10655,7 @@ fn start_paste(s: &mut App, mode: fileops::Mode, conflict: fileops::Conflict, so
     // Starting a second one used to drop the first worker's receiver, losing
     // its undo record, and released staged files while it was still reading
     // them.
-    if s.op_rx.is_some() {
+    if s.op_rx.is_some() || s.cloud.busy {
         s.notice = "Wait for the current operation to finish".into();
         return;
     }
@@ -10635,7 +10709,10 @@ fn start_paste(s: &mut App, mode: fileops::Mode, conflict: fileops::Conflict, so
 }
 
 fn start_delete(s: &mut App, mode: fileops::DeleteMode, paths: Vec<PathBuf>) {
-    if s.op_rx.is_some() {
+    if paths.iter().any(|p| cloudui::is_cloud_path(p)) {
+        return cloudui::start_delete(s, paths);
+    }
+    if s.op_rx.is_some() || s.cloud.busy {
         s.notice = "Wait for the current operation to finish".into();
         return;
     }
@@ -10677,7 +10754,7 @@ fn start_delete(s: &mut App, mode: fileops::DeleteMode, paths: Vec<PathBuf>) {
 /// the bin. This ran on the window thread, so a full bin, or one holding a
 /// large folder, froze the window until it was done.
 fn start_bin_purge(s: &mut App, items: Option<Vec<fileops::BinItem>>) {
-    if s.op_rx.is_some() {
+    if s.op_rx.is_some() || s.cloud.busy {
         s.notice = "Wait for the current operation to finish".into();
         return;
     }
@@ -10718,7 +10795,7 @@ fn begin_paste(s: &mut App) {
         s.notice = "Nothing to paste".into();
         return;
     };
-    if s.view != View::Files {
+    if !matches!(s.view, View::Files | View::Remote) {
         s.notice = "Open a folder to paste into".into();
         return;
     }
@@ -10739,6 +10816,9 @@ fn same_folder(a: &Path, b: &Path) -> bool {
 /// Copy or move sources into a target, asking about conflicts. Cutting into
 /// the folder an item already lives in is a no-op, not a conflict.
 fn paste_into(s: &mut App, sources: Vec<PathBuf>, mode: fileops::Mode, target: PathBuf) {
+    if cloudui::involves_cloud(&sources, &target) {
+        return cloudui::start_transfer(s, sources, mode == fileops::Mode::Cut, target);
+    }
     let sources: Vec<PathBuf> = if mode == fileops::Mode::Cut {
         sources
             .into_iter()
@@ -10778,6 +10858,9 @@ fn begin_delete(s: &mut App, permanent: bool) {
     if paths.is_empty() {
         return;
     }
+    // A drive with a trash of its own keeps what is deleted there; the rest
+    // delete for good, and the dialog says so.
+    let permanent = if s.view == View::Remote { permanent || !cloudui::delete_recoverable(s, &paths) } else { permanent };
     s.menu = None;
     open_dialog(s, Dialog::Delete { permanent, paths });
 }
@@ -10812,7 +10895,7 @@ fn begin_rename(s: &mut App) {
 }
 
 fn begin_new_folder(s: &mut App) {
-    if s.view != View::Files {
+    if !matches!(s.view, View::Files | View::Remote) {
         s.notice = "Open a folder to create one in".into();
         return;
     }
@@ -10827,6 +10910,10 @@ fn begin_new_folder(s: &mut App) {
 /// Start a new empty file. The name is selected up to the extension, as
 /// Explorer does, so typing replaces the name and keeps the type.
 fn begin_new_file(s: &mut App) {
+    if s.view == View::Remote {
+        s.notice = "New files are made in local folders. Make one there and copy it in.".into();
+        return;
+    }
     if s.view != View::Files {
         s.notice = "Open a folder to create a file in".into();
         return;
@@ -10844,6 +10931,9 @@ fn commit_rename(s: &mut App) {
     let name = edit.text.trim().to_string();
     if name.is_empty() {
         return;
+    }
+    if cloudui::is_cloud_path(&path) {
+        return cloudui::start_rename(s, &path, name);
     }
     match fileops::rename(&path, &name) {
         Ok(target) if target != path => {
@@ -10876,6 +10966,9 @@ fn commit_new_folder(s: &mut App) {
     let name = edit.text.trim().to_string();
     if name.is_empty() {
         return;
+    }
+    if cloudui::is_cloud_path(&parent) {
+        return cloudui::start_new_folder(s, &parent, name);
     }
     match fileops::create_folder(&parent, &name) {
         Ok(path) => {
@@ -11030,6 +11123,9 @@ fn open_selected(s: &mut App) {
 /// Open one path: a folder navigates, a file opens with its default app. A
 /// file is remembered in Home's Recent list.
 fn open_path(s: &mut App, path: &str, is_dir: bool) {
+    if cloud::is_cloud(path) && !is_dir {
+        return cloudui::open_file(s, path);
+    }
     if is_dir {
         go(s, PathBuf::from(path));
         return;
@@ -11552,6 +11648,12 @@ fn handle_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         return true;
     }
+    if s.cloud.add.is_some() {
+        return cloudui::add_key(s, &ev.key);
+    }
+    if let Some(handled) = cloudui::page_key(s, &ev.key) {
+        return handled;
+    }
     if s.dialog.is_some() {
         if ev.key == Key::Escape {
             close_dialog(s);
@@ -11760,7 +11862,7 @@ fn handle_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     // In a folder, typing narrows the list to the names that contain what has
     // been typed, shown in a floating bar. A space starts nothing: it toggles
     // the focused row until there is a filter for it to be part of.
-    if s.view == View::Files
+    if matches!(s.view, View::Files | View::Remote)
         && !s.searching
         && let Some(text) = typed_text(ev)
         && (text != " " || !s.quick_filter.is_empty())
@@ -11876,6 +11978,10 @@ fn refresh_folder(s: &mut App) {
     if s.view == View::Files {
         let root = s.root.clone();
         set_location(s, root);
+    } else if s.view == View::Remote {
+        cloudui::reload(s);
+    } else if s.view == View::Cloud {
+        cloudui::refresh_drives(s, true);
     } else if s.view == View::ThisPc {
         refresh_volumes(s);
     } else if s.view == View::RecycleBin {
@@ -13209,6 +13315,8 @@ fn content(s: &App, p: Paint) -> El {
             View::ThisPc => this_pc_content(s, p),
             View::Gallery => gallery_content(s, p),
             View::RecycleBin => files_list(s, p),
+            View::Cloud => cloudui::page(s, p),
+            View::Remote => cloudui::remote_content(s, p),
             View::Files => files_list(s, p),
         }
     };
@@ -13263,7 +13371,7 @@ fn preview_shown(s: &App) -> bool {
     // The pane needs its own width and the page beside it needs a usable one; a
     // window that cannot give both shows the page, which is what the person is
     // reading, and the pane comes back when there is room for it again.
-    s.preview && body_width(s) >= 700.0
+    s.preview && s.view != View::Cloud && body_width(s) >= 700.0
 }
 
 /// The room the page on screen has beside the rail and, when it is drawn, the
@@ -13359,7 +13467,7 @@ fn status_bar(s: &App, p: Paint) -> El {
     }
 
     // A folder being read says so, and counts up, rather than looking empty.
-    let reading = s.scan_rx.is_some();
+    let reading = s.scan_rx.is_some() || s.cloud.listing.is_some();
     let progress = if reading && s.scan_seen > 0 {
         format!("Reading folder… {} items", s.scan_seen)
     } else {
@@ -13602,6 +13710,13 @@ fn main() {
                 s.preview = true;
             }),
             ("recyclebin", |s| open_recycle_bin(s)),
+            // The Cloud page with no drives, with a mock drive of each state,
+            // the add dialog, the Google guide, and a folder inside a drive.
+            ("cloud-empty", |s| cloudui::scene(s, "empty")),
+            ("cloud", |s| cloudui::scene(s, "drives")),
+            ("cloud-add", |s| cloudui::scene(s, "add")),
+            ("cloud-google", |s| cloudui::scene(s, "google")),
+            ("cloud-remote", |s| cloudui::scene(s, "remote")),
             ("list", |s| {
                 load(s, Fixture::Downloads);
                 s.mode = Mode::List;
@@ -14507,7 +14622,7 @@ mod window_tests {
 mod rail_tests {
     use super::*;
 
-    /// The chevrons on This PC and Network were decoration: there was no state
+    /// The chevrons on This PC and Cloud were decoration: there was no state
     /// behind them, so pressing one navigated instead of opening anything.
     #[test]
     fn a_chevron_opens_and_closes_its_list() {

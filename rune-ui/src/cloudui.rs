@@ -1,0 +1,2490 @@
+//! The window's side of cloud drives: the Cloud page and its drive cards, the
+//! add dialog with each provider's setup guide, remote folders in the file
+//! list, and the jobs that copy, move, rename, delete and open files in them.
+//!
+//! Nothing here touches the network on the window thread. Workers answer
+//! through `CloudMsg`, which `drain` folds into the window each frame.
+
+use super::*;
+use crate::cloud::{self, Account, CloudMsg, Loc, Provider, SavedClient, Status, ops};
+use rune::LoopSpec;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+const PAGE_TITLE: TextStyle = TextStyle::new(20.0, 600.0).lh(28.0);
+const DIALOG_TITLE: TextStyle = TextStyle::new(18.0, 600.0).lh(24.0);
+const CARD_W: f32 = 296.0;
+const CARD_H: f32 = 116.0;
+/// Fluent's 250 ms step: long enough to read as arriving, short enough that a
+/// page of cards is settled before the eye gets there.
+const CARD_ENTER: f32 = 0.25;
+const STAGGER: f32 = 0.045;
+
+// ------------------------------------------------------------------ state ----
+
+/// Everything the window keeps about cloud drives.
+pub(crate) struct CloudState {
+    pub(crate) accounts: Vec<Account>,
+    pub(crate) clients: Vec<SavedClient>,
+    /// Each drive's card state, by account id.
+    pub(crate) status: HashMap<String, Status>,
+    pub(crate) secrets: Arc<dyn cloud::Secrets>,
+    pub(crate) tx: std::sync::mpsc::Sender<CloudMsg>,
+    pub(crate) rx: std::sync::mpsc::Receiver<CloudMsg>,
+    /// The card the keyboard and the menu act on.
+    pub(crate) selected: Option<usize>,
+    pub(crate) add: Option<AddFlow>,
+    /// The folder whose listing is on its way.
+    pub(crate) listing: Option<Loc>,
+    /// Why the folder on screen could not be read.
+    pub(crate) list_error: Option<String>,
+    /// A cloud job owns the status bar.
+    pub(crate) busy: bool,
+    /// Cloud files opened in a local app, watched so a save goes back up.
+    pub(crate) opened: Vec<Opened>,
+    pub(crate) opened_checked: Instant,
+    /// A file to open in its app once its download lands.
+    pub(crate) open_after: Option<Loc>,
+    /// The nickname editor: the account and its draft.
+    pub(crate) nickname: Option<(String, TextEdit)>,
+    /// The drive waiting for a Disconnect confirmation.
+    pub(crate) disconnect: Option<String>,
+    /// Where the edit closures land when the dialog they belong to is gone.
+    scratch: TextEdit,
+    /// Each card's More button, so its menu opens under it.
+    more_rects: RefCell<HashMap<String, Live<[f32; 4]>>>,
+}
+
+/// A cloud file handed to a local app.
+pub(crate) struct Opened {
+    loc: Loc,
+    path: PathBuf,
+    modified: Option<std::time::SystemTime>,
+}
+
+impl CloudState {
+    pub(crate) fn new() -> Self {
+        let (tx, rx) = std::sync::mpsc::channel();
+        Self {
+            accounts: Vec::new(),
+            clients: Vec::new(),
+            status: HashMap::new(),
+            secrets: Arc::new(cloud::Keychain),
+            tx,
+            rx,
+            selected: None,
+            add: None,
+            listing: None,
+            list_error: None,
+            busy: false,
+            opened: Vec::new(),
+            opened_checked: Instant::now(),
+            open_after: None,
+            nickname: None,
+            disconnect: None,
+            scratch: TextEdit::new(""),
+            more_rects: RefCell::new(HashMap::new()),
+        }
+    }
+
+    pub(crate) fn account(&self, id: &str) -> Option<&Account> {
+        self.accounts.iter().find(|a| a.id == id)
+    }
+
+    fn ctx(&self) -> ops::Ctx {
+        ops::Ctx { accounts: self.accounts.clone(), clients: self.clients.clone(), secrets: self.secrets.clone() }
+    }
+}
+
+fn sender(s: &App) -> cloud::Sender {
+    cloud::Sender { tx: s.cloud.tx.clone(), wake: s.waker.clone() }
+}
+
+/// The name a cloud path goes by in the rail and in tabs: the drive's
+/// nickname at its root, the folder's own name inside it.
+pub(crate) fn display_name(s: &App, path: &str) -> String {
+    match Loc::parse(path) {
+        Some(loc) if loc.is_root() => {
+            s.cloud.account(&loc.account).map(Account::title).unwrap_or_else(|| "Cloud drive".into())
+        }
+        Some(loc) => loc.name().to_string(),
+        None => path_name(path),
+    }
+}
+
+/// A pinned drive's mark in the rail; folders inside drives keep the folder.
+pub(crate) fn pin_glyph(s: &App, path: &str, size: f32) -> Option<El> {
+    let loc = Loc::parse(path).filter(Loc::is_root)?;
+    let provider = s.cloud.account(&loc.account)?.provider;
+    Some(provider_mark(provider, size))
+}
+
+// ------------------------------------------------------------- navigation ----
+
+/// The rail's Cloud row. A re-press checks the drives again.
+pub(crate) fn open_cloud(s: &mut App) {
+    s.menu = None;
+    if s.view == View::Cloud {
+        refresh_drives(s, true);
+        return;
+    }
+    s.history.push(spot_of(s));
+    s.forward.clear();
+    show_cloud(s);
+}
+
+/// Draw the Cloud page, as history and the rail both do.
+pub(crate) fn show_cloud(s: &mut App) {
+    enter_page(s);
+    refresh_drives(s, false);
+}
+
+fn enter_page(s: &mut App) {
+    clear_search(s);
+    s.address_edit = None;
+    s.drag = None;
+    s.drag_press = None;
+    s.marquee = None;
+    s.marquee_rects.borrow_mut().clear();
+    s.view = View::Cloud;
+    s.root = PathBuf::new();
+    s.tab = "Cloud".into();
+    s.crumbs = vec!["Cloud".into()];
+    s.search = "Search Cloud".into();
+    s.search_edit.text.clear();
+    s.quick_filter.clear();
+    s.entries.clear();
+    s.groups.clear();
+    s.contextual = false;
+    s.keep_order = false;
+    s.count_override = None;
+    s.notice.clear();
+    s.cloud.listing = None;
+    s.cloud.list_error = None;
+    s.cloud.selected = None;
+    clear_selection(s);
+    refresh_visible(s);
+}
+
+/// Ask each drive how it is. `all` re-checks the ones already known to be
+/// fine too, which only a deliberate refresh does.
+pub(crate) fn refresh_drives(s: &mut App, all: bool) {
+    let stale: Vec<Account> = s
+        .cloud
+        .accounts
+        .iter()
+        .filter(|a| all || !matches!(s.cloud.status.get(&a.id), Some(Status::Ready(_))))
+        .cloned()
+        .collect();
+    if stale.is_empty() {
+        return;
+    }
+    for account in &stale {
+        s.cloud.status.insert(account.id.clone(), Status::Connecting);
+    }
+    let out = sender(s);
+    cloud::refresh_all(&stale, &s.cloud.clients, s.cloud.secrets.clone(), &out);
+}
+
+/// Open a folder inside a drive, as a step of history.
+pub(crate) fn go_remote(s: &mut App, loc: Loc) {
+    s.menu = None;
+    if s.cloud.account(&loc.account).is_none() {
+        s.notice = "That cloud drive is no longer linked".into();
+        return;
+    }
+    if s.view == View::Remote && s.root.as_os_str() == loc.to_uri().as_str() {
+        return;
+    }
+    s.history.push(spot_of(s));
+    s.forward.clear();
+    show_remote(s, loc);
+}
+
+/// Show a remote folder and start reading it.
+pub(crate) fn show_remote(s: &mut App, loc: Loc) {
+    let Some(account) = s.cloud.account(&loc.account).cloned() else {
+        s.notice = "That cloud drive is no longer linked".into();
+        return;
+    };
+    clear_search(s);
+    s.address_edit = None;
+    s.drag = None;
+    s.drag_press = None;
+    s.os_hover = None;
+    s.marquee = None;
+    s.marquee_rects.borrow_mut().clear();
+    let tab = if loc.is_root() { account.title() } else { loc.name().to_string() };
+    let mut crumbs = vec![account.title()];
+    crumbs.extend(loc.path.split('/').filter(|p| !p.is_empty()).map(str::to_string));
+    s.root = PathBuf::from(loc.to_uri());
+    s.entries.clear();
+    s.scan_ms = 0.0;
+    s.crumbs = crumbs;
+    s.tab = tab.clone();
+    s.search = format!("Search {tab}");
+    s.search_edit.text.clear();
+    s.quick_filter.clear();
+    s.view = View::Remote;
+    s.contextual = false;
+    s.groups.clear();
+    clear_selection(s);
+    s.notice.clear();
+    s.menu = None;
+    s.keep_order = false;
+    s.count_override = None;
+    refresh_visible(s);
+    begin_list(s, loc);
+}
+
+/// The location on screen, when it is a remote folder.
+pub(crate) fn current(s: &App) -> Option<Loc> {
+    (s.view == View::Remote).then(|| Loc::parse(&s.root.to_string_lossy())).flatten()
+}
+
+fn begin_list(s: &mut App, loc: Loc) {
+    let Some(account) = s.cloud.account(&loc.account).cloned() else { return };
+    s.cloud.listing = Some(loc.clone());
+    s.cloud.list_error = None;
+    cloud::spawn_list(account, s.cloud.clients.clone(), s.cloud.secrets.clone(), loc, sender(s));
+}
+
+/// F5 and the Retry button on a remote folder.
+pub(crate) fn reload(s: &mut App) {
+    if let Some(loc) = current(s) {
+        begin_list(s, loc);
+    }
+}
+
+/// Up from a drive's root goes to the Cloud page, as Up from a disk goes to This PC.
+pub(crate) fn go_up(s: &mut App) {
+    let Some(loc) = current(s) else { return };
+    match loc.parent() {
+        Some(parent) => go_remote(s, parent),
+        None => open_cloud(s),
+    }
+}
+
+/// Breadcrumbs of a remote folder: Cloud, the drive, then each folder.
+pub(crate) fn crumbs(s: &App) -> Vec<(String, PathBuf)> {
+    let mut out = vec![("Cloud".to_string(), PathBuf::new())];
+    let Some(loc) = current(s) else { return out };
+    for (i, at) in loc.ancestry().into_iter().enumerate() {
+        let name = if i == 0 { display_name(s, &at.to_uri()) } else { at.name().to_string() };
+        out.push((name, PathBuf::from(at.to_uri())));
+    }
+    out
+}
+
+/// An item of a listing, as the file list draws it.
+fn entry_of(folder: &Loc, item: &cloud::Item) -> Entry {
+    let kind = classify(&item.name, item.is_dir);
+    let native = google_kind(item.mime.as_deref());
+    Entry {
+        name: item.name.clone(),
+        path: folder.join(&item.name).to_uri(),
+        is_dir: item.is_dir,
+        size: item.size,
+        modified: item.modified.map(format_time).unwrap_or_default(),
+        modified_at: item.modified,
+        type_label: native.map(str::to_string).unwrap_or_else(|| kind_label(kind).to_string()),
+        kind: match native {
+            Some("Google Docs") => Kind::Document,
+            Some("Google Sheets") => Kind::Sheet,
+            Some("Google Slides") => Kind::Slides,
+            _ => kind,
+        },
+        hidden: item.name.starts_with('.'),
+        system: false,
+        fixture: false,
+        fixture_size: String::new(),
+    }
+}
+
+/// The type label of one of Google's own document types.
+fn google_kind(mime: Option<&str>) -> Option<&'static str> {
+    if !cloud::is_google_native(mime) {
+        return None;
+    }
+    Some(match mime.unwrap_or_default().trim_start_matches("application/vnd.google-apps.") {
+        "document" => "Google Docs",
+        "spreadsheet" => "Google Sheets",
+        "presentation" => "Google Slides",
+        "drawing" => "Google Drawings",
+        "form" => "Google Forms",
+        _ => "Google file",
+    })
+}
+
+// ------------------------------------------------------------------ drain ----
+
+/// Fold every worker answer into the window. True when something on screen changed.
+pub(crate) fn drain(s: &mut App, tx: &mut Tx) -> bool {
+    let changed = absorb(s);
+    let waiting = s.cloud.listing.is_some()
+        || s.cloud.busy
+        || s.cloud.add.as_ref().is_some_and(|a| a.step == AddStep::Connecting)
+        || s.cloud.status.values().any(|st| *st == Status::Connecting);
+    if waiting {
+        // The workers wake the window themselves; this only keeps a headless
+        // render, whose waker does nothing, picking their answers up.
+        tx.wake_after(std::time::Duration::from_millis(50));
+    } else if !s.cloud.opened.is_empty() {
+        tx.wake_after(std::time::Duration::from_secs(2));
+    }
+    changed
+}
+
+/// The messages waiting, folded in.
+fn absorb(s: &mut App) -> bool {
+    let mut changed = false;
+    while let Ok(msg) = s.cloud.rx.try_recv() {
+        changed = true;
+        match msg {
+            CloudMsg::Status { account, status } => {
+                if s.cloud.account(&account).is_some() {
+                    s.cloud.status.insert(account, status);
+                }
+            }
+            CloudMsg::Listed { loc, result, ms } => {
+                if s.cloud.listing.as_ref() != Some(&loc) {
+                    continue;
+                }
+                s.cloud.listing = None;
+                if current(s).as_ref() != Some(&loc) {
+                    continue;
+                }
+                match result {
+                    Ok(items) => {
+                        s.entries = items.iter().map(|item| entry_of(&loc, item)).collect();
+                        s.scan_ms = ms;
+                        s.cloud.list_error = None;
+                    }
+                    Err(e) => {
+                        s.entries.clear();
+                        s.cloud.list_error = Some(e);
+                    }
+                }
+                refresh_visible(s);
+            }
+            CloudMsg::Added { result } => added(s, result),
+            CloudMsg::Op(ops::OpMsg::Progress { name, done, total, bytes, total_bytes }) => {
+                if let Some(t) = &mut s.transfer {
+                    t.name = name;
+                    t.done = done;
+                    t.total = total;
+                    t.done_bytes = bytes;
+                    t.total_bytes = total_bytes;
+                    let dt = t.last_speed_at.elapsed().as_secs_f64();
+                    if dt >= 0.25 {
+                        let inst = t.done_bytes.saturating_sub(t.last_speed_bytes) as f64 / dt;
+                        t.speed_bps = if t.speed_bps <= 0.0 { inst } else { t.speed_bps * 0.6 + inst * 0.4 };
+                        t.last_speed_at = Instant::now();
+                        t.last_speed_bytes = t.done_bytes;
+                    }
+                }
+            }
+            CloudMsg::Op(ops::OpMsg::Done { label, result, touched, downloaded }) => {
+                job_done(s, label, result, touched, downloaded);
+            }
+        }
+    }
+    changed |= watch_opened(s);
+    changed
+}
+
+fn job_done(
+    s: &mut App,
+    label: &'static str,
+    result: Result<usize, String>,
+    touched: Vec<Loc>,
+    downloaded: Option<(Loc, PathBuf)>,
+) {
+    s.cloud.busy = false;
+    s.transfer = None;
+    if s.op_rx.is_none() {
+        s.op_cancel = None;
+        let staged = std::mem::take(&mut s.drop_staged);
+        osdrag::release(&staged);
+    }
+    let past = match label {
+        "Copying" => "Copied",
+        "Moving" => "Moved",
+        "Deleting" => "Deleted",
+        "Renaming" => "Renamed",
+        "Creating" => "Created",
+        "Downloading" => "Downloaded",
+        "Uploading" => "Saved to the drive",
+        _ => "Finished",
+    };
+    let notice = match &result {
+        Ok(n) if matches!(label, "Copying" | "Moving" | "Deleting") => {
+            format!("{past} {n} item{}", if *n == 1 { "" } else { "s" })
+        }
+        Ok(_) => past.to_string(),
+        Err(e) => e.clone(),
+    };
+    // A move into a local folder or out of one changed the disk under it.
+    if s.view == View::Files && matches!(label, "Copying" | "Moving") {
+        let root = s.root.clone();
+        set_location(s, root);
+    }
+    if let Some(here) = current(s)
+        && touched.contains(&here)
+    {
+        begin_list(s, here);
+    }
+    if let Some((loc, path)) = downloaded
+        && result.is_ok()
+        && s.cloud.open_after.as_ref() == Some(&loc)
+    {
+        s.cloud.open_after = None;
+        open_local_copy(s, loc, path);
+        return;
+    }
+    s.notice = notice;
+}
+
+// ------------------------------------------------------------------- jobs ----
+
+/// Start a cloud job in the status bar, unless another operation owns it.
+fn start_job(s: &mut App, job: ops::Job, total: usize) -> bool {
+    if s.op_rx.is_some() || s.cloud.busy {
+        s.notice = "Wait for the current operation to finish".into();
+        return false;
+    }
+    let cancel = Arc::new(AtomicBool::new(false));
+    s.op_cancel = Some(cancel.clone());
+    s.transfer = Some(Transfer::new(job.label(), total));
+    s.cloud.busy = true;
+    let ctx = s.cloud.ctx();
+    let out = sender(s);
+    std::thread::spawn(move || ops::run(job, ctx, cancel, out));
+    true
+}
+
+/// Whether a paste or drop has a cloud drive at either end.
+pub(crate) fn involves_cloud(sources: &[PathBuf], target: &Path) -> bool {
+    cloud::is_cloud(&target.to_string_lossy()) || sources.iter().any(|p| cloud::is_cloud(&p.to_string_lossy()))
+}
+
+/// Copy or move into a folder when a drive is at either end. Names that are
+/// taken get a number, as a paste of a copy into its own folder does.
+pub(crate) fn start_transfer(s: &mut App, sources: Vec<PathBuf>, mv: bool, target: PathBuf) {
+    s.menu = None;
+    let target = ops::End::parse(&target.to_string_lossy());
+    let sources: Vec<ops::End> = sources
+        .iter()
+        .map(|p| ops::End::parse(&p.to_string_lossy()))
+        .filter(|src| !mv || !same_parent(src, &target))
+        .collect();
+    if sources.is_empty() {
+        s.notice = "Those items are already in this folder".into();
+        return;
+    }
+    let total = sources.len();
+    if start_job(s, ops::Job::Transfer { sources, target, mv }, total)
+        && mv
+        && matches!(s.clipboard, Some((_, fileops::Mode::Cut)))
+    {
+        // The cut is being carried out; pasting it again would find nothing.
+        s.clipboard = None;
+    }
+}
+
+fn same_parent(src: &ops::End, target: &ops::End) -> bool {
+    match (src, target) {
+        (ops::End::Cloud(a), ops::End::Cloud(b)) => a.parent().as_ref() == Some(b),
+        (ops::End::Local(a), ops::End::Local(b)) => a.parent().is_some_and(|p| same_folder(p, b)),
+        _ => false,
+    }
+}
+
+/// Whether a delete of these paths can be taken back in the drive itself.
+pub(crate) fn delete_recoverable(s: &App, paths: &[PathBuf]) -> bool {
+    paths.iter().all(|p| {
+        Loc::parse(&p.to_string_lossy())
+            .and_then(|loc| s.cloud.account(&loc.account).map(|a| ops::delete_recoverable(a.provider)))
+            .unwrap_or(false)
+    })
+}
+
+/// Where a recoverable delete goes, in the words of the service.
+pub(crate) fn trash_name(s: &App, paths: &[PathBuf]) -> String {
+    let provider = paths
+        .first()
+        .and_then(|p| Loc::parse(&p.to_string_lossy()))
+        .and_then(|loc| s.cloud.account(&loc.account).map(|a| a.provider));
+    match provider {
+        Some(Provider::GoogleDrive) => "Google Drive's trash".into(),
+        Some(Provider::OneDrive) => "OneDrive's recycle bin".into(),
+        Some(Provider::Dropbox) => "Dropbox's deleted files".into(),
+        Some(Provider::Seafile) => "Seafile's trash".into(),
+        _ => "the drive's trash".into(),
+    }
+}
+
+/// A drag's rule when a drive is at either end: within one drive it moves,
+/// anywhere else it copies, as between two disks. None when no drive is in it.
+pub(crate) fn same_drive(paths: &[String], target: &Path) -> Option<bool> {
+    let target = target.to_string_lossy();
+    if !cloud::is_cloud(&target) && !paths.iter().any(|p| cloud::is_cloud(p)) {
+        return None;
+    }
+    let drive = Loc::parse(&target).map(|l| l.account);
+    Some(drive.is_some() && paths.iter().all(|p| Loc::parse(p).map(|l| l.account) == drive))
+}
+
+pub(crate) fn is_cloud_path(path: &Path) -> bool {
+    cloud::is_cloud(&path.to_string_lossy())
+}
+
+pub(crate) fn start_delete(s: &mut App, paths: Vec<PathBuf>) {
+    let items: Vec<Loc> = paths.iter().filter_map(|p| Loc::parse(&p.to_string_lossy())).collect();
+    let total = items.len();
+    if total > 0 {
+        start_job(s, ops::Job::Delete { items }, total);
+    }
+}
+
+pub(crate) fn start_rename(s: &mut App, path: &Path, name: String) {
+    if let Some(from) = Loc::parse(&path.to_string_lossy())
+        && from.name() != name
+    {
+        start_job(s, ops::Job::Rename { from, to: name }, 1);
+    }
+}
+
+pub(crate) fn start_new_folder(s: &mut App, parent: &Path, name: String) {
+    if let Some(parent) = Loc::parse(&parent.to_string_lossy()) {
+        start_job(s, ops::Job::NewFolder { parent, name }, 1);
+    }
+}
+
+// ---------------------------------------------------------------- opening ----
+
+/// Open a file from a drive: Google's own documents in the browser, anything
+/// else downloaded to the cache and handed to its app.
+pub(crate) fn open_file(s: &mut App, path: &str) {
+    let Some(loc) = Loc::parse(path) else { return };
+    let native = s.entries.iter().find(|e| e.path == path).is_some_and(|e| e.type_label.starts_with("Google "));
+    if native {
+        // OpenDAL does not hand out Drive's file ids, so the browser is sent
+        // to the file by name, which Drive's search finds first.
+        let url = format!("https://drive.google.com/drive/search?q={}", url_encode(loc.name()));
+        s.notice = match cloud::open_url(&url) {
+            Ok(()) => format!("Opened {} in the browser", loc.name()),
+            Err(e) => e,
+        };
+        return;
+    }
+    let to = ops::cache_path(&ops::cache_root(), &loc);
+    s.cloud.open_after = Some(loc.clone());
+    start_job(s, ops::Job::Download { loc, to }, 1);
+}
+
+fn url_encode(text: &str) -> String {
+    let mut out = String::new();
+    for b in text.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+fn open_local_copy(s: &mut App, loc: Loc, path: PathBuf) {
+    let opened = open_with_default(&path);
+    s.notice = match opened {
+        Ok(()) => format!("Opened {}. Saving it puts it back on the drive.", loc.name()),
+        Err(e) => e,
+    };
+    let modified = fs::metadata(&path).and_then(|m| m.modified()).ok();
+    s.cloud.opened.retain(|o| o.loc != loc);
+    s.cloud.opened.push(Opened { loc, path, modified });
+}
+
+fn open_with_default(path: &Path) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        shell::open_default(&path.to_string_lossy())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open").arg(path).spawn().map(|_| ()).map_err(|e| e.to_string())
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open").arg(path).spawn().map(|_| ()).map_err(|e| e.to_string())
+    }
+}
+
+/// Every two seconds, look for an opened copy that was saved since, and put
+/// it back on its drive.
+fn watch_opened(s: &mut App) -> bool {
+    if s.cloud.opened.is_empty() || s.cloud.opened_checked.elapsed() < std::time::Duration::from_secs(2) {
+        return false;
+    }
+    s.cloud.opened_checked = Instant::now();
+    if s.cloud.busy || s.op_rx.is_some() {
+        return false;
+    }
+    let saved = s.cloud.opened.iter_mut().find_map(|o| {
+        let now = fs::metadata(&o.path).and_then(|m| m.modified()).ok();
+        if now.is_some() && now != o.modified {
+            o.modified = now;
+            Some((o.path.clone(), o.loc.clone()))
+        } else {
+            None
+        }
+    });
+    match saved {
+        Some((from, to)) => start_job(s, ops::Job::Upload { from, to }, 1),
+        None => false,
+    }
+}
+
+// ---------------------------------------------------------- drive actions ----
+
+/// Pin a drive or a cloud folder to the rail, or take it off.
+pub(crate) fn toggle_pin_drive(s: &mut App, index: usize) {
+    if let Some(account) = s.cloud.accounts.get(index) {
+        let uri = Loc::root(&account.id).to_uri();
+        toggle_pin(s, &uri);
+    }
+}
+
+pub(crate) fn begin_nickname(s: &mut App, index: usize) {
+    s.menu = None;
+    let Some(account) = s.cloud.accounts.get(index) else { return };
+    let mut edit = TextEdit::new(account.title());
+    edit.focused = true;
+    edit.anchor = 0;
+    edit.focus = edit.text.chars().count();
+    s.cloud.nickname = Some((account.id.clone(), edit));
+}
+
+fn commit_nickname(s: &mut App) {
+    let Some((id, edit)) = s.cloud.nickname.take() else { return };
+    let name = edit.text.trim().to_string();
+    if let Some(account) = s.cloud.accounts.iter_mut().find(|a| a.id == id) {
+        // Its own provider's name is no nickname: keep the field empty so the
+        // card follows the provider's name.
+        account.nickname = if name == account.provider.label() { String::new() } else { name };
+    }
+    if let Some(loc) = current(s)
+        && loc.account == id
+    {
+        let title = s.cloud.account(&id).map(Account::title).unwrap_or_default();
+        if loc.is_root() {
+            s.tab = title.clone();
+        }
+        if let Some(first) = s.crumbs.first_mut() {
+            *first = title;
+        }
+    }
+}
+
+/// Remove a drive: its settings, its secrets, its pins.
+fn disconnect(s: &mut App, id: &str) {
+    let Some(at) = s.cloud.accounts.iter().position(|a| a.id == id) else { return };
+    let account = s.cloud.accounts.remove(at);
+    cloud::forget_secrets(s.cloud.secrets.as_ref(), id);
+    cloud::forget_operator(id);
+    s.cloud.status.remove(id);
+    let prefix = Loc::root(id).to_uri();
+    s.pinned.retain(|p| !p.starts_with(&prefix));
+    s.favorites.retain(|p| !p.starts_with(&prefix));
+    s.cloud.opened.retain(|o| o.loc.account != id);
+    s.cloud.selected = None;
+    // Without accounts the provider's app registration has nothing to serve;
+    // keep it, so linking another account needs only "Sign in".
+    s.notice = format!("{} was disconnected", account.title());
+    if current(s).is_some_and(|loc| loc.account == id) {
+        show_cloud(s);
+    }
+}
+
+// --------------------------------------------------------------- the page ----
+
+/// The Cloud page: a card per drive, and the way to add one.
+pub(crate) fn page(s: &App, p: Paint) -> El {
+    let mut page = col()
+        .key("cloud-page")
+        .grow(1.0)
+        .min_h(0.0)
+        .w_full()
+        .fill(content_fill(s, p.content))
+        .on_press(|s: &mut App| s.cloud.selected = None);
+    let header = row()
+        .w_full()
+        .px(24.0)
+        .pt(20.0)
+        .pb(4.0)
+        .gap(12.0)
+        .items_center()
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(text("Cloud drives").font(PAGE_TITLE).color(p.text))
+                .child(
+                    text(match s.cloud.accounts.len() {
+                        0 => "Browse your online storage like any folder".to_string(),
+                        1 => "1 drive linked".to_string(),
+                        n => format!("{n} drives linked"),
+                    })
+                    .font(CAPTION)
+                    .color(p.tertiary),
+                ),
+        );
+    let header = if s.cloud.accounts.is_empty() {
+        header
+    } else {
+        header
+            .child(
+                icon_button(p, Ico::Refresh, "Check every drive again")
+                    .key("cloud-refresh")
+                    .on_press(|s: &mut App| refresh_drives(s, true)),
+            )
+            .child(accent_button(p, "Add drive", Some(Ico::New)).key("cloud-add").on_press(open_add))
+    };
+    page = page.child(header);
+    if s.cloud.accounts.is_empty() {
+        return page.child(empty_state(p));
+    }
+    let count = s.cloud.accounts.len();
+    let mut grid = row().key("cloud-grid").w_full().px(24.0).py(16.0).gap(12.0).flex_wrap();
+    for (i, account) in s.cloud.accounts.iter().enumerate() {
+        grid = grid.child(entering(drive_card(s, p, i, account), i));
+    }
+    grid = grid.child(entering(add_card(p), count));
+    page.child(
+        col()
+            .key("cloud-scroll")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .child(grid),
+    )
+}
+
+/// A card's arrival: a short rise and fade, one after another.
+fn entering(card: El, i: usize) -> El {
+    card.transition(Transition::offset(0.0, 10.0).combined(Transition::opacity()))
+        .transition_motion(Curve::tween(CARD_ENTER, DECELERATE), Curve::tween(MENU_EXIT, Easing::EASE_IN))
+        .enter_delay(i as f32 * STAGGER)
+}
+
+fn empty_state(p: Paint) -> El {
+    col()
+        .key("cloud-empty")
+        .w_full()
+        .grow(1.0)
+        .center()
+        .gap(10.0)
+        .pb(48.0)
+        .child(
+            el().transition(Transition::scale(0.9).combined(Transition::opacity()))
+                .transition_motion(Curve::tween(0.333, DECELERATE), Curve::tween(MENU_EXIT, Easing::EASE_IN))
+                .child(cloud_mark(72.0)),
+        )
+        .child(
+            text("No cloud drives yet")
+                .font(DIALOG_TITLE)
+                .color(p.text)
+                .transition(Transition::offset(0.0, 8.0).combined(Transition::opacity()))
+                .transition_motion(Curve::tween(CARD_ENTER, DECELERATE), Curve::tween(MENU_EXIT, Easing::EASE_IN))
+                .enter_delay(0.06),
+        )
+        .child(
+            text("Link Google Drive, OneDrive, Dropbox or a server of your own, then browse, copy and open files as if they were on this computer.")
+                .font(UI_TEXT)
+                .color(p.secondary)
+                .w(420.0)
+                .wrap()
+                .align(Align::Center)
+                .transition(Transition::offset(0.0, 8.0).combined(Transition::opacity()))
+                .transition_motion(Curve::tween(CARD_ENTER, DECELERATE), Curve::tween(MENU_EXIT, Easing::EASE_IN))
+                .enter_delay(0.1),
+        )
+        .child(
+            el().pt(8.0)
+                .transition(Transition::offset(0.0, 8.0).combined(Transition::opacity()))
+                .transition_motion(Curve::tween(CARD_ENTER, DECELERATE), Curve::tween(MENU_EXIT, Easing::EASE_IN))
+                .enter_delay(0.14)
+                .child(accent_button(p, "Add a cloud drive", Some(Ico::New)).key("cloud-add-empty").on_press(open_add)),
+        )
+}
+
+fn card_fill(s: &App) -> Color {
+    if s.dark { Color::WHITE.alpha(0.04) } else { Color::WHITE }
+}
+
+/// One linked drive: its mark, nickname, who is signed in and how full it is.
+fn drive_card(s: &App, p: Paint, i: usize, account: &Account) -> El {
+    let selected = s.cloud.selected == Some(i);
+    let status = s.cloud.status.get(&account.id).cloned().unwrap_or(Status::Connecting);
+    let renaming = s.cloud.nickname.as_ref().filter(|(id, _)| *id == account.id).map(|(_, e)| e);
+    let [hue, _, _] = account.provider.colors();
+    let subtitle = match (&status, account.email.is_empty()) {
+        (Status::Ready(info), _) if info.email.is_some() => info.email.clone().unwrap_or_default(),
+        (_, false) => account.email.clone(),
+        _ => account.provider.label().to_string(),
+    };
+    let title: El = match renaming {
+        Some(edit) => row()
+            .w_full()
+            .h(26.0)
+            .radius(4.0)
+            .fill(p.field)
+            .border(p.hair, p.accent)
+            .px(6.0)
+            .items_center()
+            .on_press(|_s: &mut App| {})
+            .child(
+                text_input(edit, TILE_TEXT)
+                    .key(format!("nickname-{}", account.id))
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .single_line()
+                    .color(p.text)
+                    .on_edit(|s: &mut App| match &mut s.cloud.nickname {
+                        Some((_, edit)) => edit,
+                        None => &mut s.cloud.scratch,
+                    })
+                    .on_submit(|s: &mut App, _tx: &mut Tx| commit_nickname(s)),
+            ),
+        None => text(account.title().as_str()).font(TILE_TEXT).color(p.text).min_w(0.0).truncate(),
+    };
+    let info_line = match &status {
+        Status::Connecting => col()
+            .w_full()
+            .gap(6.0)
+            .child(shimmer(p, &format!("conn-{}", account.id), 1.0))
+            .child(shimmer(p, &format!("conn2-{}", account.id), 0.55)),
+        Status::Ready(info) => quota(p, &account.id, info),
+        Status::Failed(e) => row()
+            .w_full()
+            .gap(8.0)
+            .items_center()
+            .child(text(e.as_str()).font(CAPTION).color(error_ink(s)).grow(1.0).min_w(0.0).max_lines(2))
+            .child(
+                quiet_button(p, "Retry")
+                    .key(format!("retry-{}", account.id))
+                    .on_press({
+                        let id = account.id.clone();
+                        move |s: &mut App| retry(s, &id)
+                    }),
+            ),
+    };
+    let badge = match &status {
+        Status::Connecting => spinner(p, 14.0).key(format!("spin-{}", account.id)),
+        Status::Ready(_) => el().size(8.0, 8.0).radius(4.0).fill(c("#3fbf6f")).help("Connected"),
+        Status::Failed(_) => el().size(8.0, 8.0).radius(4.0).fill(error_ink(s)).help("Not connected"),
+    };
+    let more_rect = s
+        .cloud
+        .more_rects
+        .borrow_mut()
+        .entry(account.id.clone())
+        .or_insert_with(|| Live::new([0.0; 4]))
+        .clone();
+    let more = el()
+        .key(format!("more-{}", account.id))
+        .size(26.0, 26.0)
+        .radius(4.0)
+        .hover(p.hover)
+        .press_scale(0.92)
+        .center()
+        .help("More")
+        .drawn_rect_into(&more_rect)
+        .child(ico(p, Ico::More, 14.0, p.secondary))
+        // Revealed with the pointer over the card, kept while it is selected.
+        .group_opacity(if selected { 1.0 } else { 0.0 }, 1.0)
+        .on_press(move |s: &mut App| {
+            s.cloud.selected = Some(i);
+            let r = more_rect.get();
+            s.menu = Some(Menu::Context { scope: CtxScope::Cloud, target: i, x: r[0], y: r[1] + r[3] + 2.0 });
+        });
+    let card = col()
+        .key(format!("cloud-card-{}", account.id))
+        .w(CARD_W)
+        .h(CARD_H)
+        .radius(p.radius)
+        .fill(if selected { p.row_sel } else { card_fill(s) })
+        .border(p.hair, if selected { p.accent } else { p.soft_line })
+        .hover_border(if selected { p.accent } else { p.line })
+        .press_scale(0.985)
+        .px(14.0)
+        .py(12.0)
+        .gap(10.0)
+        .child(
+            row()
+                .w_full()
+                .gap(12.0)
+                .items_center()
+                .child(
+                    el().size(44.0, 44.0)
+                        .radius(10.0)
+                        .fill(c(hue).alpha(if s.dark { 0.18 } else { 0.10 }))
+                        .center()
+                        .child(provider_mark(account.provider, 28.0)),
+                )
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(row().w_full().gap(6.0).items_center().child(title.grow(1.0)).child(badge))
+                        .child(text(subtitle.as_str()).font(CAPTION).color(p.tertiary).min_w(0.0).truncate()),
+                )
+                .child(more),
+        )
+        .child(info_line);
+    let open = account.id.clone();
+    let card = card
+        .on_press(move |s: &mut App| s.cloud.selected = Some(i))
+        .on_double_press(move |s: &mut App| go_remote(s, Loc::root(&open)))
+        .on_secondary_press(move |s: &mut App, at: rune::PointerPress, _tx: &mut Tx| {
+            s.cloud.selected = Some(i);
+            s.menu = Some(Menu::Context { scope: CtxScope::Cloud, target: i, x: at.x, y: at.y });
+        })
+        .on_drop_files({
+            let id = account.id.clone();
+            move |s: &mut App, files, tx: &mut Tx| {
+                let t = Some(DropTarget::Folder(PathBuf::from(Loc::root(&id).to_uri())));
+                take_drop(s, t, files, tx);
+            }
+        });
+    lifted(s, p, card, &account.id)
+}
+
+/// A card that rises a little under the pointer: a soft shadow fades in
+/// behind it. Rows never do this; a card is a thing to pick up.
+fn lifted(s: &App, p: Paint, card: El, id: &str) -> El {
+    let key = if s.dark { 0.36 } else { 0.12 };
+    el().key(format!("lift-{id}"))
+        .hover_group_pointer()
+        .child(
+            el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .radius(p.radius)
+                .fill(card_fill(s))
+                .shadow(6.0, 18.0, Color::BLACK.alpha(key))
+                .group_opacity(0.0, 1.0)
+                .group_motion(Curve::tween(0.167, DECELERATE), Curve::tween(0.167, Easing::EASE_IN)),
+        )
+        .child(card)
+}
+
+/// The card that opens the add dialog.
+fn add_card(p: Paint) -> El {
+    col()
+        .key("cloud-card-add")
+        .w(CARD_W)
+        .h(CARD_H)
+        .radius(p.radius)
+        .border(p.hair, p.soft_line)
+        .hover_border(p.accent)
+        .hover(p.hover)
+        .press_scale(0.97)
+        .center()
+        .gap(8.0)
+        .child(
+            el().size(36.0, 36.0)
+                .radius(18.0)
+                .fill(p.accent_fill.alpha(0.12))
+                .center()
+                .child(ico(p, Ico::New, 16.0, p.accent)),
+        )
+        .child(text("Add cloud drive").font(UI_TEXT).color(p.text))
+        .on_press(open_add)
+}
+
+/// How full a drive is, the bar sliding in to its value.
+fn quota(p: Paint, id: &str, info: &cloud::Info) -> El {
+    match (info.used, info.total) {
+        (Some(used), Some(total)) if total > 0 => {
+            let frac = (used as f64 / total as f64).clamp(0.0, 1.0) as f32;
+            let ink = if frac > 0.95 {
+                c("#c42b1c")
+            } else if frac > 0.85 {
+                c("#f7a500")
+            } else {
+                p.accent_fill
+            };
+            let free = total.saturating_sub(used);
+            col()
+                .w_full()
+                .gap(6.0)
+                .child(
+                    el().w_full()
+                        .h(6.0)
+                        .radius(3.0)
+                        .fill(p.line.alpha(0.6))
+                        .clip_rounded(3.0)
+                        .child(
+                            el().w_frac(frac.max(0.01))
+                                .h_full()
+                                .radius(3.0)
+                                .fill(ink)
+                                .key(format!("quota-{id}-{}", (frac * 1000.0) as u32))
+                                .looping(LoopSpec::slide(0.6, [-1.0, 0.0], [0.0, 0.0]).easing(DECELERATE))
+                                .loop_times(1),
+                        ),
+                )
+                .child(
+                    text(format!("{} free of {}", format_size(free), format_size(total)))
+                        .font(CAPTION)
+                        .color(p.tertiary),
+                )
+        }
+        (Some(used), _) => col()
+            .w_full()
+            .gap(6.0)
+            .child(el().w_full().h(6.0))
+            .child(text(format!("{} used", format_size(used))).font(CAPTION).color(p.tertiary)),
+        _ => col()
+            .w_full()
+            .gap(6.0)
+            .child(el().w_full().h(6.0))
+            .child(text("Connected").font(CAPTION).color(p.tertiary)),
+    }
+}
+
+fn error_ink(s: &App) -> Color {
+    if s.dark { c("#ff99a4") } else { c("#c42b1c") }
+}
+
+fn retry(s: &mut App, id: &str) {
+    cloud::forget_operator(id);
+    if let Some(account) = s.cloud.account(id).cloned() {
+        s.cloud.status.insert(id.to_string(), Status::Connecting);
+        let out = sender(s);
+        cloud::refresh_all(&[account], &s.cloud.clients, s.cloud.secrets.clone(), &out);
+    }
+}
+
+/// A placeholder bar that a highlight sweeps across while the drive answers.
+fn shimmer(p: Paint, key: &str, width: f32) -> El {
+    el().key(format!("shimmer-{key}"))
+        .w_frac(width)
+        .h(8.0)
+        .radius(4.0)
+        .fill(p.line.alpha(0.45))
+        .clip_rounded(4.0)
+        .child(
+            el().w_frac(0.4)
+                .h_full()
+                .fill(Color::WHITE.alpha(0.35))
+                .looping(LoopSpec::slide(1.3, [-1.0, 0.0], [2.6, 0.0]).easing(Easing::LINEAR)),
+        )
+}
+
+/// A turning arc.
+pub(crate) fn spinner(p: Paint, size: f32) -> El {
+    let arc: Vec<[f32; 2]> = (0..=18)
+        .map(|i| {
+            let a = -std::f32::consts::FRAC_PI_2 + i as f32 / 18.0 * std::f32::consts::PI * 1.5;
+            [12.0 + 9.0 * a.cos(), 12.0 + 9.0 * a.sin()]
+        })
+        .collect();
+    canvas(
+        Shape::new()
+            .stroke_with(circle(12.0, 12.0, 9.0), true, 2.4, LineCap::Round, p.line.alpha(0.5))
+            .stroke_with(arc, false, 2.4, LineCap::Round, p.accent_fill)
+            .view_box(24.0, 24.0),
+    )
+    .size(size, size)
+    .looping(LoopSpec::rotation(0.9))
+}
+
+// ---------------------------------------------------------------- buttons ----
+
+fn accent_button(p: Paint, label: &str, icon: Option<Ico>) -> El {
+    let mut b = row()
+        .h(32.0)
+        .px(14.0)
+        .gap(6.0)
+        .radius(4.0)
+        .fill(p.accent_fill)
+        .hover_fill(p.accent_fill.alpha(0.9))
+        .press_scale(0.97)
+        .items_center();
+    if let Some(icon) = icon {
+        b = b.child(ico(p, icon, 14.0, p.accent_ink));
+    }
+    b.child(text(label).font(UI_TEXT).color(p.accent_ink))
+}
+
+fn quiet_button(p: Paint, label: &str) -> El {
+    row()
+        .h(28.0)
+        .px(12.0)
+        .radius(4.0)
+        .fill(p.field)
+        .border(p.hair, p.field_line)
+        .hover(p.hover)
+        .press_scale(0.97)
+        .center()
+        .child(text(label).font(CAPTION).color(p.text))
+}
+
+fn icon_button(p: Paint, icon: Ico, help: &str) -> El {
+    el().size(32.0, 32.0)
+        .radius(4.0)
+        .hover(p.hover)
+        .press_scale(0.92)
+        .center()
+        .help(help)
+        .child(ico(p, icon, 16.0, p.secondary))
+}
+
+// -------------------------------------------------------------- the menu ----
+
+/// The rows of a drive card's menu.
+pub(crate) fn drive_menu(s: &App, p: Paint, index: usize, rows: &mut Vec<El>, h: &mut f32) {
+    let Some(account) = s.cloud.accounts.get(index) else { return };
+    let uri = Loc::root(&account.id).to_uri();
+    let open = account.id.clone();
+    rows.push(menu_item(p, "Open", Some(Ico::Open), Some("Enter"), false).on_press(move |s: &mut App| {
+        s.menu = None;
+        go_remote(s, Loc::root(&open));
+    }));
+    *h += MENU_ROW_H;
+    rows.push(menu_item(p, "Rename", Some(Ico::Rename), Some("F2"), false).on_press(move |s: &mut App| begin_nickname(s, index)));
+    *h += MENU_ROW_H;
+    let pinned = is_pinned(s, &uri);
+    rows.push(
+        menu_item(p, if pinned { "Remove from sidebar" } else { "Pin to sidebar" }, Some(Ico::Pin), None, false).on_press(
+            move |s: &mut App| {
+                toggle_pin_drive(s, index);
+                s.menu = None;
+            },
+        ),
+    );
+    *h += MENU_ROW_H;
+    let id = account.id.clone();
+    rows.push(menu_item(p, "Check again", Some(Ico::Refresh), None, false).on_press(move |s: &mut App| {
+        s.menu = None;
+        retry(s, &id);
+    }));
+    *h += MENU_ROW_H;
+    rows.push(menu_sep(p));
+    *h += 9.0;
+    let id = account.id.clone();
+    rows.push(menu_item(p, "Disconnect…", Some(Ico::Delete), None, false).on_press(move |s: &mut App| {
+        s.menu = None;
+        s.cloud.disconnect = Some(id.clone());
+    }));
+    *h += MENU_ROW_H;
+}
+
+// ------------------------------------------------------------- the dialog ----
+
+/// Where the add dialog is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AddStep {
+    /// Which service.
+    Pick,
+    /// The app registration guide, with the client fields under it.
+    Guide,
+    /// A saved app registration: only "Sign in" is left.
+    SignIn,
+    /// The server form of a provider that does not sign in through a browser.
+    Form,
+    /// Waiting on the browser or the server.
+    Connecting,
+    /// Connected: give it a name.
+    Name,
+}
+
+pub(crate) struct AddFlow {
+    pub(crate) step: AddStep,
+    provider: Provider,
+    client_id: TextEdit,
+    client_secret: TextEdit,
+    fields: Vec<TextEdit>,
+    nickname: TextEdit,
+    error: Option<String>,
+    cancel: Option<Arc<AtomicBool>>,
+    /// The step Cancel returns to while connecting.
+    back: AddStep,
+    added: Option<cloud::Added>,
+    /// The client the sign-in used, saved on Done.
+    client: Option<SavedClient>,
+}
+
+impl AddFlow {
+    fn new() -> Self {
+        Self {
+            step: AddStep::Pick,
+            provider: Provider::GoogleDrive,
+            client_id: TextEdit::new(""),
+            client_secret: TextEdit::new(""),
+            fields: Vec::new(),
+            nickname: TextEdit::new(""),
+            error: None,
+            cancel: None,
+            back: AddStep::Pick,
+            added: None,
+            client: None,
+        }
+    }
+}
+
+pub(crate) fn open_add(s: &mut App) {
+    s.menu = None;
+    s.cloud.add = Some(AddFlow::new());
+}
+
+fn close_add(s: &mut App) {
+    if let Some(flow) = s.cloud.add.take() {
+        if let Some(cancel) = flow.cancel {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        // A drive that connected but was never named was never added: what it
+        // stored goes with it.
+        if let Some(added) = flow.added {
+            cloud::forget_secrets(s.cloud.secrets.as_ref(), &added.account.id);
+            cloud::forget_operator(&added.account.id);
+        }
+    }
+}
+
+fn pick(s: &mut App, provider: Provider) {
+    let saved = s.cloud.clients.iter().any(|c| c.provider == provider);
+    let Some(flow) = &mut s.cloud.add else { return };
+    flow.provider = provider;
+    flow.error = None;
+    flow.fields = provider.fields().iter().map(|_| TextEdit::new("")).collect();
+    if let Some(first) = flow.fields.first_mut() {
+        first.focused = true;
+    }
+    flow.step = if !provider.uses_oauth() {
+        AddStep::Form
+    } else if saved {
+        AddStep::SignIn
+    } else {
+        flow.client_id.focused = true;
+        AddStep::Guide
+    };
+}
+
+/// Which text field of the dialog an edit goes to.
+#[derive(Clone, Copy)]
+enum Field {
+    ClientId,
+    ClientSecret,
+    Nickname,
+    Form(usize),
+}
+
+fn field_mut(s: &mut App, which: Field) -> &mut TextEdit {
+    let CloudState { add, scratch, .. } = &mut s.cloud;
+    match (add.as_mut(), which) {
+        (Some(flow), Field::ClientId) => &mut flow.client_id,
+        (Some(flow), Field::ClientSecret) => &mut flow.client_secret,
+        (Some(flow), Field::Nickname) => &mut flow.nickname,
+        (Some(flow), Field::Form(i)) if i < flow.fields.len() => &mut flow.fields[i],
+        _ => scratch,
+    }
+}
+
+/// Start the browser sign-in with the client in the fields, or the saved one.
+fn start_sign_in(s: &mut App, use_saved: bool) {
+    let Some(flow) = &s.cloud.add else { return };
+    let provider = flow.provider;
+    let (client_id, typed_secret) = if use_saved {
+        match s.cloud.clients.iter().find(|c| c.provider == provider) {
+            Some(c) => (c.client_id.clone(), None),
+            None => return,
+        }
+    } else {
+        let id = flow.client_id.text.trim().to_string();
+        let secret = flow.client_secret.text.trim().to_string();
+        if id.is_empty() {
+            if let Some(flow) = &mut s.cloud.add {
+                flow.error = Some("Paste the client ID first.".into());
+            }
+            return;
+        }
+        (id, Some(secret))
+    };
+    let secrets = s.cloud.secrets.clone();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let out = sender(s);
+    if let Some(flow) = &mut s.cloud.add {
+        flow.back = flow.step;
+        flow.step = AddStep::Connecting;
+        flow.error = None;
+        flow.cancel = Some(cancel.clone());
+        flow.client = Some(SavedClient { provider, client_id: client_id.clone() });
+    }
+    std::thread::spawn(move || {
+        let result = sign_in_worker(provider, &client_id, typed_secret, secrets.as_ref(), cancel);
+        out.send(CloudMsg::Added { result });
+    });
+}
+
+fn sign_in_worker(
+    provider: Provider,
+    client_id: &str,
+    typed_secret: Option<String>,
+    secrets: &dyn cloud::Secrets,
+    cancel: Arc<AtomicBool>,
+) -> Result<cloud::Added, String> {
+    let client_key = cloud::client_key(provider);
+    let secret = match typed_secret {
+        // A typed secret replaces the saved one; an empty one means the
+        // client has none, as Microsoft's public clients do.
+        Some(secret) => {
+            if secret.is_empty() {
+                secrets.delete(&client_key, "client_secret");
+            } else {
+                secrets.set(&client_key, "client_secret", &secret)?;
+            }
+            (!secret.is_empty()).then_some(secret)
+        }
+        None => secrets.get(&client_key, "client_secret"),
+    };
+    let signed = cloud::oauth::sign_in(provider, client_id, secret.as_deref(), cancel)?;
+    let account = Account {
+        id: cloud::new_account_id(),
+        provider,
+        nickname: String::new(),
+        email: signed.info.email.clone().unwrap_or_default(),
+        options: Default::default(),
+    };
+    secrets.set(&account.id, "refresh_token", &signed.refresh_token)?;
+    Ok(cloud::Added { account, info: signed.info })
+}
+
+/// Test a server form: store its secrets under a new id, list its root, and
+/// take the secrets back out if it does not answer.
+fn start_connect(s: &mut App) {
+    let Some(flow) = &s.cloud.add else { return };
+    let provider = flow.provider;
+    let mut account = Account {
+        id: cloud::new_account_id(),
+        provider,
+        nickname: String::new(),
+        email: String::new(),
+        options: Default::default(),
+    };
+    let mut secret_values = Vec::new();
+    for (field, edit) in provider.fields().iter().zip(&flow.fields) {
+        let value = edit.text.trim().to_string();
+        if value.is_empty() {
+            continue;
+        }
+        if field.secret {
+            secret_values.push((field.key, value));
+        } else {
+            account.options.insert(field.key.to_string(), value);
+        }
+    }
+    let missing = provider
+        .fields()
+        .iter()
+        .find(|f| !f.hint.contains("optional") && !account.options.contains_key(f.key) && !secret_values.iter().any(|(k, _)| k == &f.key));
+    if let Some(field) = missing {
+        if let Some(flow) = &mut s.cloud.add {
+            flow.error = Some(format!("Fill in {}.", field.label.to_lowercase()));
+        }
+        return;
+    }
+    account.email = account
+        .options
+        .get("username")
+        .or_else(|| account.options.get("user"))
+        .or_else(|| account.options.get("bucket"))
+        .cloned()
+        .unwrap_or_default();
+    let secrets = s.cloud.secrets.clone();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let out = sender(s);
+    if let Some(flow) = &mut s.cloud.add {
+        flow.back = flow.step;
+        flow.step = AddStep::Connecting;
+        flow.error = None;
+        flow.cancel = Some(cancel.clone());
+    }
+    std::thread::spawn(move || {
+        let id = account.id.clone();
+        let result = (|| {
+            for (key, value) in &secret_values {
+                secrets.set(&id, key, value)?;
+            }
+            let info = cloud::info(&account, secrets.as_ref(), &[])?;
+            Ok(cloud::Added { account, info })
+        })();
+        if result.is_err() || cancel.load(Ordering::Relaxed) {
+            cloud::forget_secrets(secrets.as_ref(), &id);
+            cloud::forget_operator(&id);
+        }
+        out.send(CloudMsg::Added { result });
+    });
+}
+
+fn added(s: &mut App, result: Result<cloud::Added, String>) {
+    let Some(flow) = &mut s.cloud.add else {
+        // The dialog was closed while it connected: forget what it stored.
+        if let Ok(added) = result {
+            cloud::forget_secrets(s.cloud.secrets.as_ref(), &added.account.id);
+            cloud::forget_operator(&added.account.id);
+        }
+        return;
+    };
+    if flow.step != AddStep::Connecting {
+        if let Ok(added) = result {
+            cloud::forget_secrets(s.cloud.secrets.as_ref(), &added.account.id);
+            cloud::forget_operator(&added.account.id);
+        }
+        return;
+    }
+    flow.cancel = None;
+    match result {
+        Ok(added) => {
+            let mut nickname = TextEdit::new(added.account.provider.label());
+            nickname.focused = true;
+            nickname.anchor = 0;
+            nickname.focus = nickname.text.chars().count();
+            flow.nickname = nickname;
+            flow.added = Some(added);
+            flow.step = AddStep::Name;
+        }
+        Err(e) => {
+            flow.error = Some(e);
+            flow.step = flow.back;
+        }
+    }
+}
+
+fn finish_add(s: &mut App) {
+    let Some(mut flow) = s.cloud.add.take() else { return };
+    let Some(added) = flow.added.take() else { return };
+    let mut account = added.account;
+    let name = flow.nickname.text.trim().to_string();
+    if name != account.provider.label() {
+        account.nickname = name;
+    }
+    if let Some(client) = flow.client.take() {
+        s.cloud.clients.retain(|c| c.provider != client.provider);
+        s.cloud.clients.push(client);
+    }
+    s.cloud.status.insert(account.id.clone(), Status::Ready(added.info));
+    s.notice = format!("{} is linked", account.title());
+    s.cloud.accounts.push(account);
+    if s.view == View::Cloud {
+        s.cloud.selected = Some(s.cloud.accounts.len() - 1);
+    }
+}
+
+/// The add dialog's keys: Escape closes it, the fields keep their own.
+pub(crate) fn add_key(s: &mut App, key: &Key) -> bool {
+    if *key == Key::Escape {
+        close_add(s);
+        return true;
+    }
+    let Some(flow) = &s.cloud.add else { return false };
+    let typing = flow.client_id.focused
+        || flow.client_secret.focused
+        || flow.nickname.focused
+        || flow.fields.iter().any(|f| f.focused);
+    !typing
+}
+
+/// Keys while a nickname or a disconnect confirmation is open.
+pub(crate) fn page_key(s: &mut App, key: &Key) -> Option<bool> {
+    if s.cloud.disconnect.is_some() {
+        match key {
+            Key::Escape => s.cloud.disconnect = None,
+            Key::Enter => {
+                if let Some(id) = s.cloud.disconnect.take() {
+                    disconnect(s, &id);
+                }
+            }
+            _ => {}
+        }
+        return Some(true);
+    }
+    if s.cloud.nickname.is_some() {
+        if *key == Key::Escape {
+            s.cloud.nickname = None;
+            return Some(true);
+        }
+        return Some(false);
+    }
+    if s.view != View::Cloud || s.menu.is_some() || s.dialog.is_some() {
+        return None;
+    }
+    let i = s.cloud.selected?;
+    match key {
+        Key::Enter => {
+            if let Some(id) = s.cloud.accounts.get(i).map(|a| a.id.clone()) {
+                go_remote(s, Loc::root(&id));
+            }
+            Some(true)
+        }
+        Key::Function(2) => {
+            begin_nickname(s, i);
+            Some(true)
+        }
+        Key::Delete => {
+            s.cloud.disconnect = s.cloud.accounts.get(i).map(|a| a.id.clone());
+            Some(true)
+        }
+        _ => None,
+    }
+}
+
+/// The add dialog and the disconnect confirmation, over the window.
+pub(crate) fn overlay(s: &App, p: Paint) -> El {
+    if let Some(id) = &s.cloud.disconnect {
+        return disconnect_overlay(s, p, id);
+    }
+    let Some(flow) = &s.cloud.add else {
+        return el().key("cloud-overlay-none");
+    };
+    let body = match flow.step {
+        AddStep::Pick => pick_step(s, p),
+        AddStep::Guide => guide_step(p, flow, (s.rect_window.get()[3] - 380.0).clamp(110.0, 320.0)),
+        AddStep::SignIn => sign_in_step(p, flow),
+        AddStep::Form => form_step(p, flow),
+        AddStep::Connecting => connecting_step(p, flow),
+        AddStep::Name => name_step(s, p, flow),
+    };
+    let mut panel = col()
+        .key("cloud-add-panel")
+        .w(if flow.step == AddStep::Guide { 560.0 } else { 520.0 })
+        .px(24.0)
+        .py(18.0)
+        .gap(14.0)
+        .on_press(|_s: &mut App| {})
+        .origin(0.5, 0.5)
+        .transition(
+            Transition::offset(0.0, 12.0)
+                .combined(Transition::scale(0.96))
+                .combined(Transition::opacity()),
+        )
+        .transition_motion(Curve::tween(CARD_ENTER, DECELERATE), Curve::tween(MENU_EXIT, Easing::EASE_IN));
+    panel = panel.child(dialog_header(s, p, flow));
+    if let Some(e) = &flow.error {
+        panel = panel.child(
+            row()
+                .w_full()
+                .radius(4.0)
+                .px(12.0)
+                .py(8.0)
+                .gap(8.0)
+                .fill(error_ink(s).alpha(0.10))
+                .border(p.hair, error_ink(s).alpha(0.4))
+                .items_center()
+                .key(format!("cloud-error-{}", e.len()))
+                .transition(Transition::offset(0.0, -4.0).combined(Transition::opacity()))
+                .transition_motion(Curve::tween(MENU_ENTER, DECELERATE), Curve::tween(MENU_EXIT, Easing::EASE_IN))
+                .child(ico(p, Ico::Info, 14.0, error_ink(s)))
+                .child(text(e.as_str()).font(CAPTION).color(p.text).grow(1.0).min_w(0.0).wrap()),
+        );
+    }
+    // Each step slides in from the side it was reached from, so the dialog
+    // reads as one flow rather than a stack of windows.
+    let step = col()
+        .key(format!("cloud-step-{:?}", flow.step))
+        .w_full()
+        .gap(14.0)
+        .transition(Transition::offset(18.0, 0.0).combined(Transition::opacity()))
+        .transition_motion(Curve::tween(CARD_ENTER, DECELERATE), Curve::tween(MENU_EXIT, Easing::EASE_IN))
+        .child(body);
+    panel = style_panel(panel.child(step), s, p);
+    el().key("cloud-add-overlay")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .fill(Color::BLACK.alpha(if s.dark { 0.28 } else { 0.16 }))
+        .transition(Transition::opacity())
+        .transition_motion(Curve::tween(MENU_ENTER, DECELERATE), Curve::tween(MENU_EXIT, Easing::EASE_IN))
+        .on_press(|s: &mut App| {
+            // A press beside the dialog never throws away a sign-in under way.
+            if s.cloud.add.as_ref().is_some_and(|f| matches!(f.step, AddStep::Pick)) {
+                close_add(s);
+            }
+        })
+        .center()
+        .child(panel)
+}
+
+fn dialog_header(s: &App, p: Paint, flow: &AddFlow) -> El {
+    let (title, sub) = match flow.step {
+        AddStep::Pick => ("Add a cloud drive".to_string(), "Choose where your files live.".to_string()),
+        AddStep::Guide => (format!("Connect {}", flow.provider.label()), guide_intro(flow.provider).to_string()),
+        AddStep::SignIn => (
+            format!("Add another {} account", flow.provider.label()),
+            "Lyre uses the app registration you set up before.".to_string(),
+        ),
+        AddStep::Form => (format!("Connect {}", flow.provider.label()), flow.provider.blurb().to_string()),
+        AddStep::Connecting => (
+            if flow.provider.uses_oauth() { "Waiting for your browser".to_string() } else { "Connecting".to_string() },
+            String::new(),
+        ),
+        AddStep::Name => ("Drive connected".to_string(), "Give it a name you will recognise.".to_string()),
+    };
+    let back = matches!(flow.step, AddStep::Guide | AddStep::SignIn | AddStep::Form);
+    let mut head = row().w_full().gap(12.0).items_center();
+    if back {
+        head = head.child(
+            icon_button(p, Ico::Back, "Back")
+                .key("cloud-add-back")
+                .on_press(|s: &mut App| {
+                    if let Some(flow) = &mut s.cloud.add {
+                        flow.step = AddStep::Pick;
+                        flow.error = None;
+                    }
+                }),
+        );
+    }
+    if flow.step != AddStep::Pick {
+        head = head.child(
+            el().size(40.0, 40.0)
+                .radius(10.0)
+                .fill(c(flow.provider.colors()[0]).alpha(if s.dark { 0.18 } else { 0.10 }))
+                .center()
+                .child(provider_mark(flow.provider, 26.0)),
+        );
+    }
+    let mut words = col().grow(1.0).min_w(0.0).gap(2.0).child(text(title.as_str()).font(DIALOG_TITLE).color(p.text));
+    if !sub.is_empty() {
+        words = words.child(text(sub.as_str()).font(CAPTION).color(p.secondary).w_full().wrap());
+    }
+    head.child(words).child(
+        icon_button(p, Ico::Close, "Close")
+            .key("cloud-add-close")
+            .on_press(|s: &mut App| close_add(s)),
+    )
+}
+
+fn pick_step(s: &App, p: Paint) -> El {
+    let mut grid = row().w_full().gap(8.0).flex_wrap();
+    let offered: Vec<Provider> = Provider::OFFERED.into_iter().filter(|pr| pr.available()).collect();
+    for (i, provider) in offered.iter().copied().enumerate() {
+        let saved = s.cloud.clients.iter().any(|c| c.provider == provider);
+        let blurb = if saved { "Ready: just sign in" } else { provider.blurb() };
+        grid = grid.child(
+            row()
+                .key(format!("pick-{}", provider.scheme()))
+                .w(228.0)
+                .h(60.0)
+                .px(10.0)
+                .gap(10.0)
+                .radius(6.0)
+                .border(p.hair, p.soft_line)
+                .hover_border(p.accent)
+                .hover(p.hover)
+                .press_scale(0.97)
+                .items_center()
+                .child(
+                    el().size(36.0, 36.0)
+                        .radius(8.0)
+                        .fill(c(provider.colors()[0]).alpha(if s.dark { 0.18 } else { 0.10 }))
+                        .center()
+                        .child(provider_mark(provider, 22.0)),
+                )
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(1.0)
+                        .child(text(provider.label()).font(UI_TEXT).color(p.text).truncate())
+                        .child(text(blurb).font(CAPTION).color(p.tertiary).truncate()),
+                )
+                .transition(Transition::offset(0.0, 6.0).combined(Transition::opacity()))
+                .transition_motion(Curve::tween(MENU_ENTER, DECELERATE), Curve::tween(MENU_EXIT, Easing::EASE_IN))
+                .enter_delay(0.04 + i as f32 * 0.025)
+                .on_press(move |s: &mut App| pick(s, provider)),
+        );
+    }
+    let mut body = col().w_full().gap(12.0).child(grid);
+    if !Provider::Sftp.available() {
+        body = body.child(
+            text("SFTP is not offered on Windows: Lyre reaches SFTP servers through the system ssh client's control socket, which only Linux and macOS have.")
+                .font(CAPTION)
+                .color(p.tertiary)
+                .w_full()
+                .wrap(),
+        );
+    }
+    body.child(
+        text("Your passwords and sign-ins are kept in the system's own keychain, never in Lyre's settings.")
+            .font(CAPTION)
+            .color(p.tertiary)
+            .w_full()
+            .wrap(),
+    )
+}
+
+fn guide_intro(provider: Provider) -> &'static str {
+    match provider {
+        Provider::GoogleDrive => {
+            "Google needs an app registration of your own before Lyre can reach Drive. It is free, takes about five minutes, and you only do it once: every later Google account just signs in."
+        }
+        Provider::OneDrive => "Microsoft needs an app registration of your own. It is free and you only do it once.",
+        Provider::Dropbox => "Dropbox needs an app of your own. It is free and you only do it once.",
+        _ => "",
+    }
+}
+
+/// One step of a setup guide: what to do, and the page to do it on.
+pub(crate) struct GuideStep {
+    title: &'static str,
+    body: &'static str,
+    link: Option<&'static str>,
+}
+
+pub(crate) fn guide(provider: Provider) -> &'static [GuideStep] {
+    match provider {
+        Provider::GoogleDrive => &[
+            GuideStep {
+                title: "Create a Google Cloud project",
+                body: "Sign in with any Google account and create a project. Name it anything, for example Lyre.",
+                link: Some("https://console.cloud.google.com/projectcreate"),
+            },
+            GuideStep {
+                title: "Turn on the Google Drive API",
+                body: "Check that your new project is selected at the top, then press Enable.",
+                link: Some("https://console.cloud.google.com/flows/enableapi?apiid=drive.googleapis.com"),
+            },
+            GuideStep {
+                title: "Set up the consent screen",
+                body: "In Google Auth Platform press Get started. Under Branding give the app a name and your email. Under Audience choose External, then press Publish app so the status says In production. Left in Testing, Google signs you out every 7 days.",
+                link: Some("https://console.cloud.google.com/auth/overview"),
+            },
+            GuideStep {
+                title: "Create a Desktop app client",
+                body: "Under Clients press Create client, choose Desktop app as the application type, and press Create. Copy the client ID and the client secret it shows.",
+                link: Some("https://console.cloud.google.com/auth/clients"),
+            },
+            GuideStep {
+                title: "Paste them below and sign in",
+                body: "Google then says it has not verified the app. It is your own app: press Advanced, then Go to (your app's name), then Continue.",
+                link: None,
+            },
+        ],
+        Provider::OneDrive => &[
+            GuideStep {
+                title: "Register an app",
+                body: "Press New registration. Under Supported account types choose personal and work or school accounts. Under Redirect URI choose Public client/native and enter http://localhost",
+                link: Some("https://entra.microsoft.com/#view/Microsoft_AAD_RegisteredApps/ApplicationsListBlade"),
+            },
+            GuideStep {
+                title: "Allow public client flows",
+                body: "Under Authentication, set Allow public client flows to Yes and save.",
+                link: None,
+            },
+            GuideStep {
+                title: "Copy the Application (client) ID",
+                body: "It is on the app's Overview page. A public client needs no secret: leave that field empty.",
+                link: None,
+            },
+        ],
+        Provider::Dropbox => &[
+            GuideStep {
+                title: "Create an app",
+                body: "Choose Scoped access and Full Dropbox, and give it any name.",
+                link: Some("https://www.dropbox.com/developers/apps/create"),
+            },
+            GuideStep {
+                title: "Give it permissions",
+                body: "On the Permissions tab tick files.metadata.read, files.content.read, files.content.write and account_info.read, then press Submit.",
+                link: None,
+            },
+            GuideStep {
+                title: "Add the redirect address",
+                body: "On the Settings tab add http://localhost:53682/ under Redirect URIs. Copy the App key and App secret from the same page.",
+                link: None,
+            },
+        ],
+        _ => &[],
+    }
+}
+
+fn guide_step(p: Paint, flow: &AddFlow, steps_h: f32) -> El {
+    let mut steps = col().w_full().gap(4.0);
+    for (i, step) in guide(flow.provider).iter().enumerate() {
+        let mut line = row()
+            .key(format!("guide-{i}"))
+            .w_full()
+            .radius(6.0)
+            .px(10.0)
+            .py(8.0)
+            .gap(12.0)
+            .hover(p.hover)
+            .child(
+                el().size(24.0, 24.0)
+                    .radius(12.0)
+                    .fill(p.accent_fill.alpha(0.14))
+                    .center()
+                    .child(text(format!("{}", i + 1)).font(CAPTION).color(p.accent)),
+            )
+            .child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(2.0)
+                    .child(text(step.title).font(TILE_TEXT).color(p.text))
+                    .child(text(step.body).font(CAPTION).color(p.secondary).w_full().wrap()),
+            )
+            .transition(Transition::offset(0.0, 6.0).combined(Transition::opacity()))
+            .transition_motion(Curve::tween(MENU_ENTER, DECELERATE), Curve::tween(MENU_EXIT, Easing::EASE_IN))
+            .enter_delay(0.05 + i as f32 * 0.04);
+        if let Some(url) = step.link {
+            line = line.child(
+                quiet_button(p, "Open")
+                    .key(format!("guide-open-{i}"))
+                    .help(url)
+                    .on_press(move |s: &mut App| {
+                        if let Err(e) = cloud::open_url(url)
+                            && let Some(flow) = &mut s.cloud.add
+                        {
+                            flow.error = Some(e);
+                        }
+                    }),
+            );
+        }
+        steps = steps.child(line);
+    }
+    let (id_label, secret_label) = match flow.provider {
+        Provider::Dropbox => ("App key", "App secret"),
+        Provider::OneDrive => ("Application (client) ID", "Client secret (leave empty)"),
+        _ => ("Client ID", "Client secret"),
+    };
+    col()
+        .w_full()
+        .gap(14.0)
+        .child(
+            col()
+                .key("guide-scroll")
+                .w_full()
+                .max_h(steps_h)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(steps),
+        )
+        .child(el().w_full().h(p.hair).fill(p.soft_line))
+        .child(labelled_field(p, id_label, &flow.client_id, Field::ClientId, false, "…apps.googleusercontent.com"))
+        .child(labelled_field(p, secret_label, &flow.client_secret, Field::ClientSecret, true, ""))
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .items_center()
+                .child(text("Both stay on this computer.").font(CAPTION).color(p.tertiary).grow(1.0))
+                .child(
+                    accent_button(p, &format!("Sign in with {}", short_name(flow.provider)), None)
+                        .key("guide-sign-in")
+                        .on_press(|s: &mut App| start_sign_in(s, false)),
+                ),
+        )
+}
+
+fn short_name(provider: Provider) -> &'static str {
+    match provider {
+        Provider::GoogleDrive => "Google",
+        Provider::OneDrive => "Microsoft",
+        Provider::Dropbox => "Dropbox",
+        other => other.label(),
+    }
+}
+
+fn sign_in_step(p: Paint, flow: &AddFlow) -> El {
+    col()
+        .w_full()
+        .gap(14.0)
+        .child(
+            text(format!(
+                "Your browser opens on {}'s sign-in page. Choose the account to add and allow access; Lyre picks the answer up by itself.",
+                short_name(flow.provider)
+            ))
+            .font(UI_TEXT)
+            .color(p.secondary)
+            .w_full()
+            .wrap(),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .items_center()
+                .child(
+                    text("Use a different app registration")
+                        .font(CAPTION)
+                        .color(p.accent)
+                        .key("sign-in-new-client")
+                        .on_press(|s: &mut App| {
+                            if let Some(flow) = &mut s.cloud.add {
+                                flow.step = AddStep::Guide;
+                                flow.client_id.focused = true;
+                            }
+                        }),
+                )
+                .child(el().grow(1.0))
+                .child(
+                    accent_button(p, &format!("Sign in with {}", short_name(flow.provider)), None)
+                        .key("sign-in-saved")
+                        .on_press(|s: &mut App| start_sign_in(s, true)),
+                ),
+        )
+}
+
+fn form_step(p: Paint, flow: &AddFlow) -> El {
+    let mut body = col().w_full().gap(12.0);
+    for (i, (field, edit)) in flow.provider.fields().iter().zip(&flow.fields).enumerate() {
+        body = body.child(labelled_field(p, field.label, edit, Field::Form(i), field.secret, field.hint));
+    }
+    body.child(
+        row()
+            .w_full()
+            .gap(8.0)
+            .items_center()
+            .child(el().grow(1.0))
+            .child(accent_button(p, "Connect", None).key("form-connect").on_press(start_connect)),
+    )
+}
+
+fn labelled_field(p: Paint, label: &str, edit: &TextEdit, which: Field, secret: bool, hint: &str) -> El {
+    let mut input = text_input(edit, UI_TEXT)
+        .key(format!("cloud-field-{label}"))
+        .grow(1.0)
+        .min_w(0.0)
+        .single_line()
+        .color(p.text)
+        .placeholder(hint, p.tertiary)
+        .on_edit(move |s: &mut App| field_mut(s, which))
+        .on_submit(move |s: &mut App, _tx: &mut Tx| match which {
+            Field::Nickname => finish_add(s),
+            Field::ClientId | Field::ClientSecret => start_sign_in(s, false),
+            Field::Form(_) => start_connect(s),
+        });
+    if secret {
+        input = input.secure();
+    }
+    col()
+        .w_full()
+        .gap(4.0)
+        .child(text(label).font(CAPTION).color(p.secondary))
+        .child(
+            row()
+                .w_full()
+                .h(FIELD_H + 2.0)
+                .radius(4.0)
+                .fill(p.field)
+                .border(p.hair, if edit.focused { p.accent } else { p.field_line })
+                .hover_border(p.accent)
+                .px(10.0)
+                .items_center()
+                .child(input),
+        )
+}
+
+fn connecting_step(p: Paint, flow: &AddFlow) -> El {
+    let words = if flow.provider.uses_oauth() {
+        format!(
+            "Finish signing in to {} in the browser window that opened. This waits until you do, or until you cancel.",
+            short_name(flow.provider)
+        )
+    } else {
+        "Checking that the server answers and the details are right.".to_string()
+    };
+    col()
+        .w_full()
+        .gap(16.0)
+        .items_center()
+        .child(spinner(p, 40.0).key("cloud-connecting-spinner"))
+        .child(text(words.as_str()).font(UI_TEXT).color(p.secondary).w_full().wrap().align(Align::Center))
+        .child(shimmer(p, "connecting", 1.0))
+        .child(
+            row().w_full().child(el().grow(1.0)).child(
+                quiet_button(p, "Cancel").key("cloud-connect-cancel").on_press(|s: &mut App| {
+                    if let Some(flow) = &mut s.cloud.add {
+                        if let Some(cancel) = flow.cancel.take() {
+                            cancel.store(true, Ordering::Relaxed);
+                        }
+                        flow.step = flow.back;
+                    }
+                }),
+            ),
+        )
+}
+
+fn name_step(s: &App, p: Paint, flow: &AddFlow) -> El {
+    let Some(added) = &flow.added else { return el() };
+    let who = added.info.email.clone().filter(|e| !e.is_empty()).unwrap_or_else(|| added.account.email.clone());
+    let space = match (added.info.used, added.info.total) {
+        (Some(used), Some(total)) if total > 0 => {
+            format!("{} free of {}", format_size(total.saturating_sub(used)), format_size(total))
+        }
+        _ => String::new(),
+    };
+    let mut facts = col().grow(1.0).min_w(0.0).gap(2.0);
+    if !who.is_empty() {
+        facts = facts.child(text(format!("Signed in as {who}")).font(UI_TEXT).color(p.text).truncate());
+    }
+    if !space.is_empty() {
+        facts = facts.child(text(space.as_str()).font(CAPTION).color(p.tertiary));
+    }
+    col()
+        .w_full()
+        .gap(14.0)
+        .child(
+            row()
+                .w_full()
+                .gap(12.0)
+                .items_center()
+                .child(
+                    el().size(32.0, 32.0)
+                        .radius(16.0)
+                        .fill(c("#0f7b0f"))
+                        .center()
+                        .child(ico(p, Ico::Check, 16.0, Color::WHITE))
+                        .transition(Transition::scale(0.4).combined(Transition::opacity()))
+                        .transition_motion(Curve::Spring(Spring::BOUNCY), Curve::tween(MENU_EXIT, Easing::EASE_IN)),
+                )
+                .child(facts),
+        )
+        .child(labelled_field(p, "Name", &flow.nickname, Field::Nickname, false, added.account.provider.label()))
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .items_center()
+                .child(
+                    text(if s.cloud.accounts.iter().any(|a| a.provider == added.account.provider) {
+                        "Drives of the same service are told apart by their names."
+                    } else {
+                        "You can rename it later from its card."
+                    })
+                    .font(CAPTION)
+                    .color(p.tertiary)
+                    .grow(1.0),
+                )
+                .child(accent_button(p, "Done", Some(Ico::Check)).key("cloud-add-done").on_press(finish_add)),
+        )
+}
+
+fn disconnect_overlay(s: &App, p: Paint, id: &str) -> El {
+    let name = s.cloud.account(id).map(Account::title).unwrap_or_default();
+    let panel = style_panel(
+        col()
+            .key("cloud-disconnect-panel")
+            .w(420.0)
+            .px(20.0)
+            .py(18.0)
+            .gap(14.0)
+            .on_press(|_s: &mut App| {})
+            .transition(Transition::offset(0.0, 8.0).combined(Transition::scale(0.96)).combined(Transition::opacity()))
+            .transition_motion(Curve::tween(MENU_ENTER, DECELERATE), Curve::tween(MENU_EXIT, Easing::EASE_IN))
+            .child(text(format!("Disconnect {name}?")).font(TILE_TEXT).color(p.text))
+            .child(
+                text("Lyre forgets this drive and its sign-in. The files stay where they are, and you can link the drive again later.")
+                    .font(UI_TEXT)
+                    .color(p.secondary)
+                    .w_full()
+                    .wrap(),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .child(el().grow(1.0))
+                    .child(
+                        dialog_button(p, "Cancel", false, false)
+                            .key("disconnect-cancel")
+                            .on_press(|s: &mut App| s.cloud.disconnect = None),
+                    )
+                    .child(dialog_button(p, "Disconnect", true, true).key("disconnect-confirm").on_press(|s: &mut App| {
+                        if let Some(id) = s.cloud.disconnect.take() {
+                            disconnect(s, &id);
+                        }
+                    })),
+            ),
+        s,
+        p,
+    );
+    el().key("cloud-disconnect-overlay")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .fill(Color::BLACK.alpha(if s.dark { 0.18 } else { 0.10 }))
+        .on_press(|s: &mut App| s.cloud.disconnect = None)
+        .center()
+        .child(panel)
+}
+
+// ----------------------------------------------------------- remote folders ----
+
+/// A remote folder: the file list once it has answered, a skeleton while it
+/// reads, or what went wrong with a way to try again.
+pub(crate) fn remote_content(s: &App, p: Paint) -> El {
+    if let Some(e) = &s.cloud.list_error {
+        return col()
+            .key("remote-error")
+            .grow(1.0)
+            .w_full()
+            .fill(content_fill(s, p.content))
+            .center()
+            .gap(10.0)
+            .child(cloud_mark(56.0))
+            .child(text("This folder could not be read").font(TILE_TEXT).color(p.text))
+            .child(text(e.as_str()).font(UI_TEXT).color(p.secondary).w(440.0).wrap().align(Align::Center))
+            .child(accent_button(p, "Try again", Some(Ico::Refresh)).key("remote-retry").on_press(reload));
+    }
+    if s.cloud.listing.is_some() && s.entries.is_empty() {
+        let mut rows = col().key("remote-loading").w_full().px(16.0).pt(14.0).gap(14.0);
+        for i in 0..8 {
+            rows = rows.child(
+                row()
+                    .w_full()
+                    .gap(10.0)
+                    .items_center()
+                    .child(el().size(18.0, 18.0).radius(4.0).fill(p.line.alpha(0.45)))
+                    .child(shimmer(p, &format!("row-{i}"), [0.5, 0.35, 0.42, 0.28, 0.46, 0.31, 0.39, 0.25][i]))
+                    // The skeleton waits a moment, so a drive that answers
+                    // quickly never shows one at all (DESIGN.md, States).
+                    .transition(Transition::opacity())
+                    .transition_motion(Curve::tween(CARD_ENTER, DECELERATE), Curve::tween(MENU_EXIT, Easing::EASE_IN))
+                    .enter_delay(0.14 + i as f32 * 0.03),
+            );
+        }
+        return col().key("remote").grow(1.0).min_h(0.0).w_full().fill(content_fill(s, p.content)).child(rows);
+    }
+    files_list(s, p)
+}
+
+// ------------------------------------------------------------------ marks ----
+
+/// The Cloud place's mark: a soft blue cloud.
+pub(crate) fn cloud_shape(ink: Color, light: Color) -> Shape {
+    let mut sh = Shape::new()
+        .fill(circle(8.0, 14.5, 5.0), ink)
+        .fill(circle(13.5, 10.5, 6.5), ink)
+        .fill(circle(18.0, 15.0, 4.5), ink)
+        .fill(vec![[8.0, 14.0], [18.0, 14.0], [18.0, 19.5], [8.0, 19.5]], ink);
+    sh = sh.fill(circle(12.0, 9.0, 3.0), light);
+    sh
+}
+
+pub(crate) fn cloud_mark(size: f32) -> El {
+    canvas(cloud_shape(c("#3b9bdd"), c("#7cc4ee").alpha(0.6)).view_box(24.0, 24.0)).size(size, size)
+}
+
+/// Each service's mark, drawn from simple shapes in its own colours.
+pub(crate) fn provider_mark(provider: Provider, size: f32) -> El {
+    let [a, b, cc] = provider.colors();
+    let (a, b, cc) = (c(a), c(b), c(cc));
+    let sh = match provider {
+        Provider::GoogleDrive => Shape::new()
+            .fill(vec![[8.5, 3.0], [12.0, 9.0], [5.0, 21.0], [1.5, 15.0]], a)
+            .fill(vec![[8.5, 3.0], [15.5, 3.0], [22.5, 15.0], [15.5, 15.0]], b)
+            .fill(vec![[5.0, 21.0], [8.5, 15.0], [22.5, 15.0], [19.0, 21.0]], cc),
+        Provider::OneDrive => Shape::new()
+            .fill(circle(9.0, 13.0, 5.0), a)
+            .fill(circle(14.5, 10.0, 6.0), b)
+            .fill(circle(18.5, 15.0, 4.0), cc)
+            .fill(vec![[6.0, 15.0], [19.0, 15.0], [19.0, 19.0], [6.0, 19.0]], cc)
+            .fill(circle(6.0, 16.0, 3.0), cc),
+        Provider::Dropbox => {
+            let diamond = |cx: f32, cy: f32| vec![[cx, cy - 3.6], [cx + 4.6, cy], [cx, cy + 3.6], [cx - 4.6, cy]];
+            Shape::new()
+                .fill(diamond(7.0, 6.5), a)
+                .fill(diamond(17.0, 6.5), a)
+                .fill(diamond(7.0, 13.5), b)
+                .fill(diamond(17.0, 13.5), b)
+                .fill(diamond(12.0, 18.0), cc)
+        }
+        Provider::WebDav => Shape::new()
+            .stroke_with(circle(12.0, 12.0, 5.0), true, 2.6, LineCap::Round, a)
+            .stroke_with(circle(4.5, 12.0, 2.6), true, 2.0, LineCap::Round, b)
+            .stroke_with(circle(19.5, 12.0, 2.6), true, 2.0, LineCap::Round, b),
+        Provider::Seafile => Shape::new()
+            .fill(circle(9.0, 14.0, 6.0), a)
+            .fill(circle(15.5, 11.0, 6.5), b)
+            .fill(circle(15.5, 11.0, 3.0), Color::WHITE.alpha(0.7)),
+        Provider::S3 => Shape::new()
+            .fill(vec![[4.0, 6.0], [20.0, 6.0], [17.5, 21.0], [6.5, 21.0]], a)
+            .fill(vec![[4.0, 6.0], [20.0, 6.0], [20.0, 8.5], [4.0, 8.5]], b)
+            .fill(vec![[6.0, 13.0], [18.0, 13.0], [17.6, 15.0], [6.4, 15.0]], cc),
+        Provider::Sftp => Shape::new()
+            .fill(vec![[2.0, 4.0], [22.0, 4.0], [22.0, 20.0], [2.0, 20.0]], a)
+            .stroke(vec![[6.0, 9.0], [9.5, 12.0], [6.0, 15.0]], 1.8, Color::WHITE)
+            .line([11.5, 15.5], [17.0, 15.5], 1.8, LineCap::Round, Color::WHITE),
+        Provider::Memory => Shape::new()
+            .fill(vec![[5.0, 5.0], [19.0, 5.0], [19.0, 19.0], [5.0, 19.0]], a)
+            .fill(vec![[8.0, 8.0], [16.0, 8.0], [16.0, 16.0], [8.0, 16.0]], b),
+    };
+    canvas(sh.view_box(24.0, 24.0)).size(size, size)
+}
+
+// ----------------------------------------------------------------- scenes ----
+
+/// Headless scenes: drives that never reach the network or the keychain.
+pub(crate) fn scene(s: &mut App, which: &str) {
+    s.cloud.secrets = Arc::new(cloud::MemorySecrets::default());
+    s.cloud.accounts.clear();
+    s.cloud.clients.clear();
+    s.cloud.status.clear();
+    let gb = 1024 * 1024 * 1024u64;
+    let mock = |provider: Provider, nickname: &str, email: &str| Account {
+        id: cloud::new_account_id(),
+        provider,
+        nickname: nickname.into(),
+        email: email.into(),
+        options: Default::default(),
+    };
+    match which {
+        "empty" => enter_page(s),
+        "drives" => {
+            let drives = [
+                (mock(Provider::GoogleDrive, "Personal", "you@example.com"), Status::Ready(cloud::Info {
+                    email: Some("you@example.com".into()),
+                    used: Some(9 * gb + gb / 2),
+                    total: Some(15 * gb),
+                })),
+                (mock(Provider::GoogleDrive, "Work", "you@work.example"), Status::Ready(cloud::Info {
+                    email: Some("you@work.example".into()),
+                    used: Some(1890 * gb),
+                    total: Some(2048 * gb),
+                })),
+                (mock(Provider::OneDrive, "", "you@outlook.example"), Status::Connecting),
+                (mock(Provider::Dropbox, "Photos", "you@example.com"), Status::Ready(cloud::Info {
+                    email: Some("you@example.com".into()),
+                    used: Some(gb + gb / 3),
+                    total: Some(2 * gb),
+                })),
+                (
+                    mock(Provider::WebDav, "Home server", "you"),
+                    Status::Failed("The server did not answer. Check that it is running and reachable.".into()),
+                ),
+            ];
+            for (account, status) in drives {
+                s.cloud.status.insert(account.id.clone(), status);
+                s.cloud.accounts.push(account);
+            }
+            enter_page(s);
+            s.cloud.selected = Some(0);
+        }
+        "add" => {
+            enter_page(s);
+            open_add(s);
+        }
+        "google" => {
+            enter_page(s);
+            open_add(s);
+            pick(s, Provider::GoogleDrive);
+        }
+        "remote" => {
+            let account = mock(Provider::Memory, "Work", "");
+            let op = cloud::memory_drive(&account.id);
+            for dir in ["Contracts/", "Design/", "Photos/"] {
+                let _ = op.create_dir(dir);
+            }
+            for (name, size) in [("Budget 2027.xlsx", 48_213usize), ("Notes.md", 2_150), ("Roadmap.pdf", 812_004)] {
+                let _ = op.write(name, vec![0u8; size]);
+            }
+            let id = account.id.clone();
+            s.cloud.accounts.push(account);
+            let loc = Loc::root(&id).join("Photos");
+            let _ = op.create_dir("Photos/2026/");
+            let _ = op.write("Photos/Beach.jpg", vec![0u8; 3_400_000]);
+            let _ = op.write("Photos/Dinner.jpg", vec![0u8; 2_100_000]);
+            show_remote(s, loc.clone());
+            // Listed here rather than by the worker, so the first frame has it.
+            if let Ok(items) = cloud::list(&op, &loc) {
+                s.entries = items.iter().map(|item| entry_of(&loc, item)).collect();
+            }
+            s.cloud.listing = None;
+            refresh_visible(s);
+        }
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A window with no drives of the machine's own and secrets kept in memory.
+    fn init_for_tests() -> App {
+        let mut s = init();
+        s.cloud.accounts.clear();
+        s.cloud.clients.clear();
+        s.pinned.clear();
+        s.favorites.clear();
+        s.cloud.secrets = Arc::new(cloud::MemorySecrets::default());
+        s
+    }
+
+    /// Save to a store of its own, read it into a fresh window, and remove it.
+    fn restarted(s: &App) -> App {
+        let store = format!("lyre-cloud-test-{}", cloud::new_account_id());
+        persist_to(s, &store);
+        let mut back = init_for_tests();
+        load_prefs_from(&mut back, &store);
+        if let Some(p) = rune::prefs::Prefs::open(&store).path() {
+            let _ = std::fs::remove_dir_all(p.parent().unwrap_or(p));
+        }
+        back
+    }
+
+    fn with_drive() -> (App, String) {
+        let mut s = init_for_tests();
+        let id = format!("t{}", cloud::new_account_id());
+        s.cloud.accounts.push(Account {
+            id: id.clone(),
+            provider: Provider::Memory,
+            nickname: "Work".into(),
+            email: String::new(),
+            options: Default::default(),
+        });
+        let op = cloud::memory_drive(&id);
+        op.create_dir("Photos/").unwrap();
+        op.write("notes.txt", b"hello".to_vec()).unwrap();
+        (s, id)
+    }
+
+    fn settle(s: &mut App, until: impl Fn(&App) -> bool) {
+        let deadline = Instant::now() + std::time::Duration::from_secs(60);
+        while !until(s) && Instant::now() < deadline {
+            absorb(s);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(until(s), "the cloud worker answers in time");
+    }
+
+    #[test]
+    fn a_drive_root_lists_and_its_crumbs_read_cloud_then_the_nickname() {
+        let (mut s, id) = with_drive();
+        go_remote(&mut s, Loc::root(&id));
+        assert_eq!(s.view, View::Remote);
+        settle(&mut s, |s| s.cloud.listing.is_none());
+        let mut names: Vec<_> = s.entries.iter().map(|e| e.name.clone()).collect();
+        names.sort();
+        assert_eq!(names, ["Photos", "notes.txt"]);
+        assert!(s.entries.iter().all(|e| e.path.starts_with(&format!("cloud://{id}/"))));
+        let crumbs: Vec<String> = crumbs(&s).into_iter().map(|(n, _)| n).collect();
+        assert_eq!(crumbs, ["Cloud", "Work"]);
+        assert_eq!(s.tab, "Work");
+    }
+
+    #[test]
+    fn up_walks_out_of_a_drive_to_the_cloud_page_and_back_returns() {
+        let (mut s, id) = with_drive();
+        go_remote(&mut s, Loc::root(&id).join("Photos"));
+        settle(&mut s, |s| s.cloud.listing.is_none());
+        go_up(&mut s);
+        assert_eq!(current(&s), Some(Loc::root(&id)));
+        go_up(&mut s);
+        assert_eq!(s.view, View::Cloud);
+        assert!(go_back(&mut s));
+        assert_eq!(current(&s), Some(Loc::root(&id)));
+    }
+
+    #[test]
+    fn a_nickname_renames_the_card_and_the_breadcrumb_and_is_saved() {
+        let (mut s, id) = with_drive();
+        s.cloud.accounts[0].provider = Provider::WebDav;
+        go_remote(&mut s, Loc::root(&id));
+        begin_nickname(&mut s, 0);
+        s.cloud.nickname.as_mut().unwrap().1.text = "Home server".into();
+        commit_nickname(&mut s);
+        assert_eq!(s.cloud.accounts[0].title(), "Home server");
+        assert_eq!(s.tab, "Home server");
+        let back = restarted(&s);
+        assert_eq!(back.cloud.accounts, s.cloud.accounts);
+        // The provider's own name is not a nickname.
+        begin_nickname(&mut s, 0);
+        s.cloud.nickname.as_mut().unwrap().1.text = "WebDAV / Nextcloud".into();
+        commit_nickname(&mut s);
+        assert!(s.cloud.accounts[0].nickname.is_empty());
+    }
+
+    #[test]
+    fn a_pinned_drive_survives_a_restart_and_a_disconnect_takes_it_away() {
+        let (mut s, id) = with_drive();
+        s.cloud.accounts[0].provider = Provider::WebDav;
+        toggle_pin_drive(&mut s, 0);
+        let folder = Loc::root(&id).join("Photos").to_uri();
+        toggle_pin(&mut s, &folder);
+        assert_eq!(s.pinned.len(), 2);
+        let back = restarted(&s);
+        assert!(is_pinned(&back, &Loc::root(&id).to_uri()));
+        assert!(is_pinned(&back, &folder));
+        assert_eq!(display_name(&back, &Loc::root(&id).to_uri()), "Work");
+        assert_eq!(display_name(&back, &folder), "Photos");
+        s.cloud.secrets.set(&id, "password", "x").unwrap();
+        disconnect(&mut s, &id);
+        assert!(s.cloud.accounts.is_empty());
+        assert!(s.pinned.is_empty(), "the drive's pins go with it");
+        assert_eq!(s.cloud.secrets.get(&id, "password"), None, "and its secrets");
+    }
+
+    #[test]
+    fn copy_and_paste_between_a_drive_and_a_local_folder_runs_as_a_job() {
+        let (mut s, id) = with_drive();
+        let dir = std::env::temp_dir().join(format!("lyre-cloudui-{}", cloud::new_account_id()));
+        fs::create_dir_all(&dir).unwrap();
+        let src = PathBuf::from(Loc::root(&id).join("notes.txt").to_uri());
+        paste_into(&mut s, vec![src], fileops::Mode::Copy, dir.clone());
+        assert!(s.transfer.is_some(), "the status bar shows the job");
+        settle(&mut s, |s| !s.cloud.busy);
+        assert_eq!(fs::read(dir.join("notes.txt")).unwrap(), b"hello");
+        // And back up, beside the original, under a new number.
+        paste_into(&mut s, vec![dir.join("notes.txt")], fileops::Mode::Copy, PathBuf::from(Loc::root(&id).to_uri()));
+        settle(&mut s, |s| !s.cloud.busy);
+        assert!(cloud::memory_drive(&id).exists("notes (2).txt").unwrap());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_delete_on_a_drive_says_whether_it_can_be_taken_back() {
+        let (mut s, id) = with_drive();
+        let path = PathBuf::from(Loc::root(&id).join("notes.txt").to_uri());
+        assert!(!delete_recoverable(&s, std::slice::from_ref(&path)), "a test drive has no trash");
+        s.cloud.accounts[0].provider = Provider::GoogleDrive;
+        assert!(delete_recoverable(&s, std::slice::from_ref(&path)));
+        assert_eq!(trash_name(&s, &[path]), "Google Drive's trash");
+    }
+
+    #[test]
+    fn a_failed_server_test_returns_to_the_form_and_forgets_what_it_stored() {
+        let mut s = init_for_tests();
+        let secrets = Arc::new(cloud::MemorySecrets::default());
+        s.cloud.secrets = secrets.clone();
+        open_add(&mut s);
+        pick(&mut s, Provider::WebDav);
+        assert_eq!(s.cloud.add.as_ref().unwrap().step, AddStep::Form);
+        start_connect(&mut s);
+        assert!(s.cloud.add.as_ref().unwrap().error.is_some(), "an empty form names the missing field");
+        let flow = s.cloud.add.as_mut().unwrap();
+        flow.fields[0].text = "http://127.0.0.1:9/".into();
+        flow.fields[1].text = "me".into();
+        flow.fields[2].text = "secret".into();
+        start_connect(&mut s);
+        assert_eq!(s.cloud.add.as_ref().unwrap().step, AddStep::Connecting);
+        settle(&mut s, |s| s.cloud.add.as_ref().is_some_and(|f| f.step != AddStep::Connecting));
+        let flow = s.cloud.add.as_ref().unwrap();
+        assert_eq!(flow.step, AddStep::Form);
+        assert!(flow.error.is_some());
+        assert!(s.cloud.accounts.is_empty());
+    }
+
+    #[test]
+    fn a_saved_google_client_skips_the_guide() {
+        let mut s = init_for_tests();
+        open_add(&mut s);
+        pick(&mut s, Provider::GoogleDrive);
+        assert_eq!(s.cloud.add.as_ref().unwrap().step, AddStep::Guide);
+        s.cloud.clients.push(SavedClient { provider: Provider::GoogleDrive, client_id: "x".into() });
+        open_add(&mut s);
+        pick(&mut s, Provider::GoogleDrive);
+        assert_eq!(s.cloud.add.as_ref().unwrap().step, AddStep::SignIn);
+        assert_eq!(guide(Provider::GoogleDrive).len(), 5);
+    }
+}

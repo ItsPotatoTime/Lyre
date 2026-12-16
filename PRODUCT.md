@@ -79,8 +79,9 @@ sharing, searching inside file contents rather than by name, a second
 window, and tab persistence. The current list is in `README.md` under "Status".
 
 Constraints:
-- No telemetry, no accounts. The only network request is the optional update check
-  against this project's own signed releases.
+- No telemetry, no Lyre accounts. Lyre makes network requests only for the optional
+  update check against this project's own signed releases, and to the cloud drives the
+  person links themselves, with credentials they register and keep in the system keychain.
 - Nothing may block the UI thread; a slow or unavailable volume must degrade, not freeze.
 - Cross-platform from one codebase. Platform-specific code sits behind `cfg` gates and
   every other platform gets a working fallback, never a Windows-shaped error.

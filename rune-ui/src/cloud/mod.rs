@@ -422,7 +422,7 @@ pub fn config(account: &Account, secrets: &dyn Secrets, clients: &[SavedClient])
             .ok_or_else(|| format!("{} needs its app registration again. Add the drive again to set it.", account.provider.label()))?;
         let refresh = secrets
             .get(&account.id, "refresh_token")
-            .ok_or("The sign-in has expired. Remove the drive and sign in again.")?;
+            .ok_or(SIGNED_OUT)?;
         kv.push(("client_id".into(), client.client_id.clone()));
         if let Some(secret) = secrets.get(&client_key(account.provider), "client_secret") {
             kv.push(("client_secret".into(), secret));
@@ -488,9 +488,17 @@ pub fn memory_drive(id: &str) -> opendal::blocking::Operator {
         .clone()
 }
 
+/// What a drive says once its sign-in no longer works. Its card then offers
+/// Sign in again, which keeps the drive, its nickname and its pins.
+pub const SIGNED_OUT: &str = "The sign-in has expired. Sign in again to reach this drive.";
+
 /// An OpenDAL error in words a person can act on.
 pub fn describe(e: opendal::Error) -> String {
     use opendal::ErrorKind as K;
+    // A refresh the service refused: OpenDAL passes the token endpoint's answer on.
+    if e.to_string().contains("invalid_grant") {
+        return SIGNED_OUT.into();
+    }
     match e.kind() {
         K::NotFound => "It is not there any more.".into(),
         K::PermissionDenied => "The drive refused: this account has no permission for that.".into(),
@@ -577,7 +585,7 @@ pub fn info(account: &Account, secrets: &dyn Secrets, clients: &[SavedClient]) -
         let secret = secrets.get(&client_key(account.provider), "client_secret");
         let refresh = secrets
             .get(&account.id, "refresh_token")
-            .ok_or("The sign-in has expired. Remove the drive and sign in again.")?;
+            .ok_or(SIGNED_OUT)?;
         let (token, rotated) = oauth::refresh(account.provider, &client.client_id, secret.as_deref(), &refresh)?;
         if let Some(rotated) = rotated {
             // Kept so the next launch signs in with the token the service

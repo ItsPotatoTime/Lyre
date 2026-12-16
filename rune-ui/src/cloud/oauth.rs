@@ -36,6 +36,25 @@ pub struct Endpoints {
 /// Dropbox matches redirect addresses exactly, port included, so it gets one.
 pub const DROPBOX_PORT: u16 = 53682;
 
+/// What a sign-in the browser refused comes back as.
+pub const ACCESS_DENIED: &str = "Access was not allowed in the browser.";
+
+/// A Google Workspace account whose administrator blocks apps of its users' own.
+pub const ADMIN_POLICY: &str = "This account belongs to an organisation whose administrator does not allow apps like this one. Sign in with a personal Google account, or ask the administrator to allow it.";
+
+/// An app set to Internal, which only accounts of its own organisation may use.
+pub const ORG_INTERNAL: &str = "The app is limited to accounts of its own organisation. In Google Auth Platform, under Audience, make it External, then sign in again.";
+
+/// Google lets a person untick the Drive permission; without it nothing can be read.
+pub const NO_DRIVE_ACCESS: &str = "Google gave Lyre no access to your Drive files. Sign in again and, on the permissions screen, tick the box for your Google Drive files.";
+
+/// Whether Google left out a scope Lyre asked for. Google lists what it granted
+/// in the token answer; when it does not, the request stands as asked.
+pub fn missing_scope(provider: Provider, granted: Option<&[String]>) -> bool {
+    let (Some(e), Some(granted)) = (endpoints(provider), granted) else { return false };
+    provider == Provider::GoogleDrive && !e.scopes.iter().all(|want| granted.iter().any(|g| g == want))
+}
+
 pub fn endpoints(provider: Provider) -> Option<Endpoints> {
     match provider {
         Provider::GoogleDrive => Some(Endpoints {
@@ -188,6 +207,10 @@ pub fn sign_in(
         .set_pkce_verifier(verifier)
         .request(&agent())
         .map_err(token_error)?;
+    let granted: Option<Vec<String>> = token.scopes().map(|v| v.iter().map(|s| s.to_string()).collect());
+    if missing_scope(provider, granted.as_deref()) {
+        return Err(NO_DRIVE_ACCESS.into());
+    }
     let refresh = token
         .refresh_token()
         .map(|t| t.secret().clone())
@@ -210,7 +233,9 @@ fn answer(stream: TcpStream, expected_state: &str) -> Option<Result<String, Stri
     let get = |k: &str| params.iter().find(|(key, _)| key == k).map(|(_, v)| v.clone());
     let result = if let Some(err) = get("error") {
         Err(match err.as_str() {
-            "access_denied" => "Access was not allowed in the browser.".to_string(),
+            "access_denied" => ACCESS_DENIED.to_string(),
+            "admin_policy_enforced" => ADMIN_POLICY.to_string(),
+            "org_internal" => ORG_INTERNAL.to_string(),
             other => format!("The service said: {other}"),
         })
     } else if let Some(code) = get("code") {
@@ -292,7 +317,7 @@ fn token_error<RE: std::error::Error + 'static, T: oauth2::ErrorResponse + 'stat
                 })
                 .unwrap_or_else(|| "the service refused".into());
             if text.starts_with("invalid_grant") {
-                "The sign-in has expired or was revoked. Remove the drive and sign in again.".into()
+                super::SIGNED_OUT.into()
             } else if text.starts_with("invalid_client") || text.starts_with("unauthorized_client") {
                 format!("The app registration was refused ({text}). Check the client ID and secret.")
             } else {
@@ -409,7 +434,7 @@ fn api_error(code: u16, body: &str) -> String {
     if code == 403 && (lower.contains("has not been used") || lower.contains("is disabled") || lower.contains("service_disabled")) {
         "The Google Drive API is not enabled for your Google Cloud project. Enable it, wait a minute and retry.".into()
     } else if code == 401 {
-        "The service did not accept the sign-in. Remove the drive and sign in again.".into()
+        super::SIGNED_OUT.into()
     } else {
         format!("The service answered {code}.")
     }
@@ -570,9 +595,28 @@ mod tests {
         let (got, _) = serve("/?state=evil&code=abc");
         assert!(matches!(got, Some(Err(_))));
         let (got, _) = serve("/?error=access_denied&state=good");
-        assert_eq!(got, Some(Err("Access was not allowed in the browser.".into())));
+        assert_eq!(got, Some(Err(ACCESS_DENIED.into())));
+        let (got, _) = serve("/?error=admin_policy_enforced&state=good");
+        assert_eq!(got, Some(Err(ADMIN_POLICY.into())));
+        let (got, _) = serve("/?error=org_internal&state=good");
+        assert_eq!(got, Some(Err(ORG_INTERNAL.into())));
         let (got, reply) = serve("/favicon.ico");
         assert_eq!(got, None);
         assert!(reply.starts_with("HTTP/1.1 404"));
+    }
+
+    /// Google lets a person untick the Drive box on its permissions screen and
+    /// still hands a token back; that token reads nothing, so it is refused.
+    #[test]
+    fn a_google_sign_in_without_the_drive_scope_is_refused() {
+        let drive = "https://www.googleapis.com/auth/drive".to_string();
+        let openid = "openid".to_string();
+        assert!(missing_scope(Provider::GoogleDrive, Some(std::slice::from_ref(&openid))));
+        assert!(missing_scope(Provider::GoogleDrive, Some(&[])));
+        assert!(!missing_scope(Provider::GoogleDrive, Some(&[openid, drive])));
+        // No list means the scopes stand as asked.
+        assert!(!missing_scope(Provider::GoogleDrive, None));
+        // Microsoft names its scopes differently in the answer; it is not checked.
+        assert!(!missing_scope(Provider::OneDrive, Some(&[])));
     }
 }

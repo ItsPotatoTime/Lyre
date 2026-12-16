@@ -43,35 +43,56 @@ nickname is what the rail, tabs and breadcrumbs show.
 Google lets a desktop app reach Drive only through an OAuth client its user
 registers. It is free and takes about five minutes, and it is done once: every
 later Google account only needs **Sign in**. The add dialog walks through the
-same steps with a button that opens each page.
+same steps with an **Open** button for each page.
 
 1. **Create a project.** Open
-   [console.cloud.google.com/projectcreate](https://console.cloud.google.com/projectcreate),
-   sign in with any Google account and create a project. The name does not
-   matter.
-2. **Turn on the Drive API.** Open
-   [the Drive API page](https://console.cloud.google.com/flows/enableapi?apiid=drive.googleapis.com)
-   with the new project selected and press **Enable**.
-3. **Set up the consent screen.** Open
-   [Google Auth Platform](https://console.cloud.google.com/auth/overview) and
-   press **Get started**. Under **Branding**, give the app a name and your email.
-   Under **Audience**, choose **External**, then press **Publish app** so the
-   status reads **In production**. In Testing, Google ends every sign-in after 7
-   days. Personal mode only lets the account that created the project sign in,
-   so it cannot hold a second Google account.
-4. **Create a Desktop app client.** Under
-   [Clients](https://console.cloud.google.com/auth/clients) press **Create
-   client**, choose **Desktop app**, and press **Create**. Copy the client ID and
-   the client secret.
-5. **Paste them into Lyre and press Sign in with Google.** The browser opens on
-   Google's sign-in. Google says it has not verified the app: it is your own
-   app, so press **Advanced**, then **Go to (your app's name)**, then
-   **Continue**. Lyre picks the answer up on a random `127.0.0.1` port and shows
-   the signed-in address.
+   [console.cloud.google.com/projectcreate](https://console.cloud.google.com/projectcreate).
+   **Project name**: `Lyre` (any name works). Press **Create**, wait a few
+   seconds, and check that Lyre is the project shown at the top left.
+2. **Turn on the Google Drive API.** Open
+   [the Drive API page](https://console.cloud.google.com/apis/library/drive.googleapis.com)
+   and press **Enable**. If the button says **Manage**, it is already on.
+3. **Set up Google Auth Platform.** Open
+   [Branding](https://console.cloud.google.com/auth/branding). If it says
+   *Google Auth Platform not configured yet*, press **Get started**:
+   **App name** `Lyre`, **User support email** your Gmail, **Next**;
+   **Audience** External, **Next**; **Contact information** your Gmail, **Next**;
+   tick *I agree to the Google API Services: User Data Policy*, **Continue**,
+   **Create**.
+4. **Add yourself as a test user.** Open
+   [Audience](https://console.cloud.google.com/auth/audience). Under **Test
+   users** press **Add users**, type the Gmail whose Drive you want in Lyre, and
+   press **Save**. Leave **Publishing status** at **Testing**: **Publish app**
+   also wants an app home page, privacy policy and terms of service on a domain
+   you own, and refuses with *you must complete your configuration on the
+   Branding page* until they are there. In Testing, Google ends a sign-in after
+   7 days; the drive's card then shows **Sign in again**, which keeps the
+   drive, its nickname and its pins.
+5. **Create a Desktop app client.** Open
+   [Clients](https://console.cloud.google.com/auth/clients) and press **Create
+   client**. **Application type**: Desktop app. **Name**: `Lyre`. Press
+   **Create**, and copy the **Client ID** and **Client secret** into Lyre.
+   Google shows the secret only once; **Download JSON** keeps a copy.
+6. **Press Sign in with Google** and choose the Gmail you added as a test user.
+   Google says *Google hasn't verified this app*: press **Continue** (or
+   **Advanced**, then **Go to Lyre (unsafe)**). Tick *See, edit, create, and
+   delete all of your Google Drive files* if it is not ticked, and press
+   **Continue**. Lyre picks the answer up on a random `127.0.0.1` port and
+   shows the signed-in address.
+
+What the sign-in can answer, and what Lyre says:
+
+| Google says | Why | What to do |
+| --- | --- | --- |
+| Error 403: access_denied, the app is being tested | The account is not a test user | Step 4 |
+| access_denied after pressing Cancel | The sign-in was refused | Sign in again |
+| admin_policy_enforced | A work or school account whose admin blocks such apps | Use a personal Gmail |
+| org_internal | The app's audience is Internal | Make it External (step 3) |
+| The Drive box left unticked | Lyre got no access to files | Sign in again and tick it |
 
 Lyre asks for the `https://www.googleapis.com/auth/drive` scope, uses PKCE, and
-checks the `state` it sent. An unverified app can be used by up to 100 Google
-accounts, which is plenty for one person's own registration.
+checks the `state` it sent. A Testing app takes up to 100 test users, which is
+plenty for one person's own registration.
 
 Google's own Docs, Sheets and Slides have no file to download; opening one sends
 the browser to Drive's search for its name.

@@ -872,14 +872,17 @@ fn drive_card(s: &App, p: Paint, i: usize, account: &Account) -> El {
             .gap(8.0)
             .items_center()
             .child(text(e.as_str()).font(CAPTION).color(error_ink(s)).grow(1.0).min_w(0.0).max_lines(2))
-            .child(
-                quiet_button(p, "Retry")
-                    .key(format!("retry-{}", account.id))
-                    .on_press({
-                        let id = account.id.clone();
-                        move |s: &mut App| retry(s, &id)
-                    }),
-            ),
+            .child(if e == cloud::SIGNED_OUT {
+                quiet_button(p, "Sign in again").key(format!("signin-{}", account.id)).on_press({
+                    let id = account.id.clone();
+                    move |s: &mut App| sign_in_again(s, &id)
+                })
+            } else {
+                quiet_button(p, "Retry").key(format!("retry-{}", account.id)).on_press({
+                    let id = account.id.clone();
+                    move |s: &mut App| retry(s, &id)
+                })
+            }),
     };
     let badge = match &status {
         Status::Connecting => spinner(p, 14.0).key(format!("spin-{}", account.id)),
@@ -1120,6 +1123,17 @@ fn accent_button(p: Paint, label: &str, icon: Option<Ico>) -> El {
     b.child(text(label).font(UI_TEXT).color(p.accent_ink))
 }
 
+/// Open a page in the browser; a browser that will not start says so in the dialog.
+fn open_button(p: Paint, url: &'static str, key: impl Into<String>) -> El {
+    quiet_button(p, "Open").key(key).help(url).on_press(move |s: &mut App| {
+        if let Err(e) = cloud::open_url(url)
+            && let Some(flow) = &mut s.cloud.add
+        {
+            flow.error = Some(e);
+        }
+    })
+}
+
 fn quiet_button(p: Paint, label: &str) -> El {
     row()
         .h(28.0)
@@ -1173,6 +1187,11 @@ pub(crate) fn drive_menu(s: &App, p: Paint, index: usize, rows: &mut Vec<El>, h:
         retry(s, &id);
     }));
     *h += MENU_ROW_H;
+    if account.provider.uses_oauth() {
+        let id = account.id.clone();
+        rows.push(menu_item(p, "Sign in again", Some(Ico::Refresh), None, false).on_press(move |s: &mut App| sign_in_again(s, &id)));
+        *h += MENU_ROW_H;
+    }
     rows.push(menu_sep(p));
     *h += 9.0;
     let id = account.id.clone();
@@ -1216,6 +1235,8 @@ pub(crate) struct AddFlow {
     added: Option<cloud::Added>,
     /// The client the sign-in used, saved on Done.
     client: Option<SavedClient>,
+    /// The drive being signed in again, which keeps its id, nickname and pins.
+    reauth: Option<String>,
 }
 
 impl AddFlow {
@@ -1232,6 +1253,7 @@ impl AddFlow {
             back: AddStep::Pick,
             added: None,
             client: None,
+            reauth: None,
         }
     }
 }
@@ -1294,6 +1316,27 @@ fn field_mut(s: &mut App, which: Field) -> &mut TextEdit {
     }
 }
 
+/// Sign a drive in again after its sign-in expired. The drive stays as it is:
+/// its id, nickname, pins and favourites, so nothing has to be set up twice.
+pub(crate) fn sign_in_again(s: &mut App, id: &str) {
+    let Some(account) = s.cloud.account(id).cloned() else { return };
+    s.menu = None;
+    let saved = s.cloud.clients.iter().any(|c| c.provider == account.provider);
+    let mut flow = AddFlow::new();
+    flow.provider = account.provider;
+    flow.reauth = Some(account.id);
+    flow.step = if saved {
+        AddStep::SignIn
+    } else {
+        flow.client_id.focused = true;
+        AddStep::Guide
+    };
+    s.cloud.add = Some(flow);
+    if saved {
+        start_sign_in(s, true);
+    }
+}
+
 /// Start the browser sign-in with the client in the fields, or the saved one.
 fn start_sign_in(s: &mut App, use_saved: bool) {
     let Some(flow) = &s.cloud.add else { return };
@@ -1314,6 +1357,7 @@ fn start_sign_in(s: &mut App, use_saved: bool) {
         }
         (id, Some(secret))
     };
+    let reauth = flow.reauth.as_ref().and_then(|id| s.cloud.account(id)).map(|a| (a.id.clone(), a.email.clone()));
     let secrets = s.cloud.secrets.clone();
     let cancel = Arc::new(AtomicBool::new(false));
     let out = sender(s);
@@ -1325,7 +1369,7 @@ fn start_sign_in(s: &mut App, use_saved: bool) {
         flow.client = Some(SavedClient { provider, client_id: client_id.clone() });
     }
     std::thread::spawn(move || {
-        let result = sign_in_worker(provider, &client_id, typed_secret, secrets.as_ref(), cancel);
+        let result = sign_in_worker(provider, &client_id, typed_secret, secrets.as_ref(), cancel, reauth);
         out.send(CloudMsg::Added { result });
     });
 }
@@ -1336,6 +1380,7 @@ fn sign_in_worker(
     typed_secret: Option<String>,
     secrets: &dyn cloud::Secrets,
     cancel: Arc<AtomicBool>,
+    reauth: Option<(String, String)>,
 ) -> Result<cloud::Added, String> {
     let client_key = cloud::client_key(provider);
     let secret = match typed_secret {
@@ -1352,8 +1397,16 @@ fn sign_in_worker(
         None => secrets.get(&client_key, "client_secret"),
     };
     let signed = cloud::oauth::sign_in(provider, client_id, secret.as_deref(), cancel)?;
+    let email = signed.info.email.clone().unwrap_or_default();
+    if let Some((_, expected)) = &reauth
+        && !expected.is_empty()
+        && !email.is_empty()
+        && !email.eq_ignore_ascii_case(expected)
+    {
+        return Err(format!("That was {email}. This drive is {expected}: sign in with that account."));
+    }
     let account = Account {
-        id: cloud::new_account_id(),
+        id: reauth.map(|(id, _)| id).unwrap_or_else(cloud::new_account_id),
         provider,
         nickname: String::new(),
         email: signed.info.email.clone().unwrap_or_default(),
@@ -1431,6 +1484,27 @@ fn start_connect(s: &mut App) {
 }
 
 fn added(s: &mut App, result: Result<cloud::Added, String>) {
+    // A drive signed in again keeps its place; only its token and state change.
+    if let Ok(added) = &result
+        && s.cloud.account(&added.account.id).is_some()
+    {
+        let id = added.account.id.clone();
+        cloud::forget_operator(&id);
+        s.cloud.status.insert(id.clone(), Status::Ready(added.info.clone()));
+        if let Some(account) = s.cloud.accounts.iter_mut().find(|a| a.id == id)
+            && account.email.is_empty()
+        {
+            account.email = added.account.email.clone();
+        }
+        if s.cloud.add.as_ref().is_some_and(|f| f.reauth.as_deref() == Some(id.as_str())) {
+            s.cloud.add = None;
+        }
+        s.notice = "Signed in again.".into();
+        if current(s).is_some_and(|loc| loc.account == id) {
+            reload(s);
+        }
+        return;
+    }
     let Some(flow) = &mut s.cloud.add else {
         // The dialog was closed while it connected: forget what it stored.
         if let Ok(added) = result {
@@ -1458,7 +1532,7 @@ fn added(s: &mut App, result: Result<cloud::Added, String>) {
             flow.step = AddStep::Name;
         }
         Err(e) => {
-            flow.error = Some(e);
+            flow.error = Some(explain_sign_in(flow.provider, e));
             flow.step = flow.back;
         }
     }
@@ -1588,7 +1662,8 @@ pub(crate) fn overlay(s: &App, p: Paint) -> El {
                 .transition(Transition::offset(0.0, -4.0).combined(Transition::opacity()))
                 .transition_motion(Curve::tween(MENU_ENTER, DECELERATE), Curve::tween(MENU_EXIT, Easing::EASE_IN))
                 .child(ico(p, Ico::Info, 14.0, error_ink(s)))
-                .child(text(e.as_str()).font(CAPTION).color(p.text).grow(1.0).min_w(0.0).wrap()),
+                .child(text(e.as_str()).font(CAPTION).color(p.text).grow(1.0).min_w(0.0).wrap())
+                .children(error_link(e).map(|url| open_button(p, url, "cloud-error-open"))),
         );
     }
     // Each step slides in from the side it was reached from, so the dialog
@@ -1742,32 +1817,56 @@ pub(crate) struct GuideStep {
     link: Option<&'static str>,
 }
 
+/// Where a Google app is published, or given test users.
+const GOOGLE_AUDIENCE: &str = "https://console.cloud.google.com/auth/audience";
+
+/// What a refused sign-in means for this service, in place of the bare answer.
+fn explain_sign_in(provider: Provider, error: String) -> String {
+    if provider == Provider::GoogleDrive && error == cloud::oauth::ACCESS_DENIED {
+        GOOGLE_DENIED.to_string()
+    } else {
+        error
+    }
+}
+
+const GOOGLE_DENIED: &str = "Google did not let this account in. Add it under Test users on the Audience page (step 4), then sign in again.";
+
+/// The page that fixes an error, when there is one.
+fn error_link(error: &str) -> Option<&'static str> {
+    (error == GOOGLE_DENIED).then_some(GOOGLE_AUDIENCE)
+}
+
 pub(crate) fn guide(provider: Provider) -> &'static [GuideStep] {
     match provider {
         Provider::GoogleDrive => &[
             GuideStep {
-                title: "Create a Google Cloud project",
-                body: "Sign in with any Google account and create a project. Name it anything, for example Lyre.",
+                title: "Create a project",
+                body: "Sign in with your Google account. Project name: Lyre (any name works). Press Create, wait a few seconds, then check that Lyre is the project shown at the top left of the page.",
                 link: Some("https://console.cloud.google.com/projectcreate"),
             },
             GuideStep {
                 title: "Turn on the Google Drive API",
-                body: "Check that your new project is selected at the top, then press Enable.",
-                link: Some("https://console.cloud.google.com/flows/enableapi?apiid=drive.googleapis.com"),
+                body: "Press Enable. If the button says Manage instead, it is already on.",
+                link: Some("https://console.cloud.google.com/apis/library/drive.googleapis.com"),
             },
             GuideStep {
-                title: "Set up the consent screen",
-                body: "In Google Auth Platform press Get started. Under Branding give the app a name and your email. Under Audience choose External, then press Publish app so the status says In production. Left in Testing, Google signs you out every 7 days.",
-                link: Some("https://console.cloud.google.com/auth/overview"),
+                title: "Set up Google Auth Platform",
+                body: "If it says Google Auth Platform not configured yet, press Get started. App name: Lyre. User support email: your Gmail. Next. Audience: External. Next. Contact information: your Gmail. Next. Tick I agree to the Google API Services: User Data Policy, press Continue, then Create.",
+                link: Some("https://console.cloud.google.com/auth/branding"),
+            },
+            GuideStep {
+                title: "Add yourself as a test user",
+                body: "Under Test users press Add users, type the Gmail whose Drive you want in Lyre, and press Save. Leave Publishing status at Testing: Publish app also asks for a home page, privacy policy and terms of service on a website you own. In Testing, Google asks you to sign in again every 7 days, and Lyre shows Sign in again on the drive when it does.",
+                link: Some(GOOGLE_AUDIENCE),
             },
             GuideStep {
                 title: "Create a Desktop app client",
-                body: "Under Clients press Create client, choose Desktop app as the application type, and press Create. Copy the client ID and the client secret it shows.",
+                body: "Press Create client. Application type: Desktop app. Name: Lyre. Press Create. Copy the Client ID and the Client secret it shows into the boxes below. Google shows the secret only once: keep that window open until both are pasted, or press Download JSON.",
                 link: Some("https://console.cloud.google.com/auth/clients"),
             },
             GuideStep {
-                title: "Paste them below and sign in",
-                body: "Google then says it has not verified the app. It is your own app: press Advanced, then Go to (your app's name), then Continue.",
+                title: "Sign in with Google",
+                body: "Press Sign in with Google below and choose the Gmail you added as a test user. Google says Google hasn't verified this app: press Continue (or Advanced, then Go to Lyre (unsafe)). On the next screen tick See, edit, create, and delete all of your Google Drive files if it is not ticked, then press Continue.",
                 link: None,
             },
         ],
@@ -1839,18 +1938,7 @@ fn guide_step(p: Paint, flow: &AddFlow, steps_h: f32) -> El {
             .transition_motion(Curve::tween(MENU_ENTER, DECELERATE), Curve::tween(MENU_EXIT, Easing::EASE_IN))
             .enter_delay(0.05 + i as f32 * 0.04);
         if let Some(url) = step.link {
-            line = line.child(
-                quiet_button(p, "Open")
-                    .key(format!("guide-open-{i}"))
-                    .help(url)
-                    .on_press(move |s: &mut App| {
-                        if let Err(e) = cloud::open_url(url)
-                            && let Some(flow) = &mut s.cloud.add
-                        {
-                            flow.error = Some(e);
-                        }
-                    }),
-            );
+            line = line.child(open_button(p, url, format!("guide-open-{i}")));
         }
         steps = steps.child(line);
     }
@@ -2002,6 +2090,24 @@ fn connecting_step(p: Paint, flow: &AddFlow) -> El {
         .child(spinner(p, 40.0).key("cloud-connecting-spinner"))
         .child(text(words.as_str()).font(UI_TEXT).color(p.secondary).w_full().wrap().align(Align::Center))
         .child(shimmer(p, "connecting", 1.0))
+        // Google answers an unpublished app with a page of its own and never
+        // comes back here, so the way out is said before it is needed.
+        .children((flow.provider == Provider::GoogleDrive).then(|| {
+            row()
+                .w_full()
+                .gap(10.0)
+                .items_center()
+                .key("cloud-google-403")
+                .child(
+                    text("If Google shows Error 403: access_denied, this account is not a test user yet. Add it under Test users on the Audience page, then cancel and sign in again.")
+                        .font(CAPTION)
+                        .color(p.tertiary)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .wrap(),
+                )
+                .child(open_button(p, GOOGLE_AUDIENCE, "cloud-google-403-open"))
+        }))
         .child(
             row().w_full().child(el().grow(1.0)).child(
                 quiet_button(p, "Cancel").key("cloud-connect-cancel").on_press(|s: &mut App| {
@@ -2134,7 +2240,12 @@ pub(crate) fn remote_content(s: &App, p: Paint) -> El {
             .child(cloud_mark(56.0))
             .child(text("This folder could not be read").font(TILE_TEXT).color(p.text))
             .child(text(e.as_str()).font(UI_TEXT).color(p.secondary).w(440.0).wrap().align(Align::Center))
-            .child(accent_button(p, "Try again", Some(Ico::Refresh)).key("remote-retry").on_press(reload));
+            .child(match current(s).filter(|_| e == cloud::SIGNED_OUT) {
+                Some(loc) => accent_button(p, "Sign in again", None)
+                    .key("remote-signin")
+                    .on_press(move |s: &mut App| sign_in_again(s, &loc.account)),
+                None => accent_button(p, "Try again", Some(Ico::Refresh)).key("remote-retry").on_press(reload),
+            });
     }
     if s.cloud.listing.is_some() && s.entries.is_empty() {
         let mut rows = col().key("remote-loading").w_full().px(16.0).pt(14.0).gap(14.0);
@@ -2485,6 +2596,54 @@ mod tests {
         open_add(&mut s);
         pick(&mut s, Provider::GoogleDrive);
         assert_eq!(s.cloud.add.as_ref().unwrap().step, AddStep::SignIn);
-        assert_eq!(guide(Provider::GoogleDrive).len(), 5);
+        assert_eq!(guide(Provider::GoogleDrive).len(), 6);
+    }
+
+    /// A Google app in Testing turns away accounts that are not test users; the
+    /// dialog says how to add one and links the page, where it used to say only
+    /// that access was not allowed.
+    #[test]
+    fn a_refused_google_sign_in_points_at_the_test_users_step() {
+        let denied = cloud::oauth::ACCESS_DENIED.to_string();
+        let said = explain_sign_in(Provider::GoogleDrive, denied.clone());
+        assert!(said.contains("Test users"), "{said}");
+        assert_eq!(error_link(&said), Some(GOOGLE_AUDIENCE));
+        // Other services, and other failures, keep their own words and no link.
+        assert_eq!(explain_sign_in(Provider::Dropbox, denied.clone()), denied);
+        assert_eq!(error_link(&denied), None);
+        assert_eq!(explain_sign_in(Provider::GoogleDrive, "Stopped".into()), "Stopped");
+        // The guide has a step of its own for it, with the same page.
+        let publish = guide(Provider::GoogleDrive).iter().find(|g| g.title == "Add yourself as a test user").unwrap();
+        assert_eq!(publish.link, Some(GOOGLE_AUDIENCE));
+        assert!(publish.body.contains("Test users"));
+    }
+
+    /// An expired Google sign-in used to say "Remove the drive and sign in
+    /// again", which lost its nickname and pins. Signing in again now keeps the
+    /// drive and only replaces its token.
+    #[test]
+    fn signing_in_again_keeps_the_drive_its_name_and_its_pins() {
+        let (mut s, id) = with_drive();
+        s.cloud.accounts[0].provider = Provider::GoogleDrive;
+        s.cloud.accounts[0].email = "you@example.com".into();
+        s.cloud.secrets.set(&id, "refresh_token", "old").unwrap();
+        toggle_pin_drive(&mut s, 0);
+        s.cloud.status.insert(id.clone(), Status::Failed(cloud::SIGNED_OUT.into()));
+        // With no saved client the guide opens first, and no browser does.
+        sign_in_again(&mut s, &id);
+        let flow = s.cloud.add.as_ref().unwrap();
+        assert_eq!(flow.step, AddStep::Guide);
+        assert_eq!(flow.reauth.as_deref(), Some(id.as_str()));
+        // The worker stores the new token under the same id and reports back.
+        s.cloud.secrets.set(&id, "refresh_token", "new").unwrap();
+        let account = s.cloud.accounts[0].clone();
+        let info = cloud::Info { email: Some(account.email.clone()), used: Some(1), total: Some(2) };
+        added(&mut s, Ok(cloud::Added { account, info: info.clone() }));
+        assert!(s.cloud.add.is_none(), "the dialog closes by itself");
+        assert_eq!(s.cloud.status.get(&id), Some(&Status::Ready(info)));
+        assert_eq!(s.cloud.accounts.len(), 1);
+        assert_eq!(s.cloud.accounts[0].nickname, "Work");
+        assert!(is_pinned(&s, &Loc::root(&id).to_uri()));
+        assert_eq!(s.cloud.secrets.get(&id, "refresh_token").as_deref(), Some("new"));
     }
 }

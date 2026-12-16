@@ -363,9 +363,168 @@ fn base64_decode(input: &str) -> Result<Vec<u8>, ()> {
     Ok(out)
 }
 
+/// A styled stretch of a note's text, as byte offsets into its `text`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Mark {
+    Bold,
+    Code,
+    Link,
+}
+
+/// One line of prose with its inline styling: markdown markers removed and
+/// recorded as byte ranges.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Inline {
+    pub text: String,
+    pub marks: Vec<(usize, usize, Mark)>,
+}
+
+/// A block of the release notes.
+#[derive(Clone, Debug, PartialEq)]
+pub enum NoteBlock {
+    Heading(String),
+    Paragraph(Inline),
+    Bullet(Inline),
+}
+
+/// Read the release notes, which are a section of CHANGELOG.md, into blocks
+/// the update dialog can draw. Only the markdown the changelog uses is
+/// understood: `#` headings, `-` or `*` bullets with indented continuation
+/// lines, paragraphs, `**bold**`, `` `code` `` and `[text](url)` links, which
+/// keep their text. Anything else stays as written.
+pub fn parse_notes(notes: &str) -> Vec<NoteBlock> {
+    enum Open {
+        None,
+        Paragraph(String),
+        Bullet(String),
+    }
+    fn close(open: &mut Open, blocks: &mut Vec<NoteBlock>) {
+        match std::mem::replace(open, Open::None) {
+            Open::None => {}
+            Open::Paragraph(raw) => blocks.push(NoteBlock::Paragraph(parse_inline(&raw))),
+            Open::Bullet(raw) => blocks.push(NoteBlock::Bullet(parse_inline(&raw))),
+        }
+    }
+    let mut blocks = Vec::new();
+    let mut open = Open::None;
+    for line in notes.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            close(&mut open, &mut blocks);
+            continue;
+        }
+        if trimmed.starts_with('#') {
+            close(&mut open, &mut blocks);
+            let heading = trimmed.trim_start_matches('#').trim();
+            if !heading.is_empty() {
+                blocks.push(NoteBlock::Heading(heading.to_string()));
+            }
+            continue;
+        }
+        let bullet = trimmed.strip_prefix("- ").or_else(|| trimmed.strip_prefix("* "));
+        let indented = line.starts_with(char::is_whitespace);
+        match (bullet, &mut open) {
+            // An indented bullet is a sub-item; it reads well enough flattened.
+            (Some(rest), _) => {
+                close(&mut open, &mut blocks);
+                open = Open::Bullet(rest.trim().to_string());
+            }
+            (None, Open::Bullet(raw)) if indented => {
+                raw.push(' ');
+                raw.push_str(trimmed);
+            }
+            (None, Open::Paragraph(raw)) => {
+                raw.push(' ');
+                raw.push_str(trimmed);
+            }
+            (None, _) => {
+                close(&mut open, &mut blocks);
+                open = Open::Paragraph(trimmed.to_string());
+            }
+        }
+    }
+    close(&mut open, &mut blocks);
+    blocks
+}
+
+fn parse_inline(raw: &str) -> Inline {
+    let mut out = Inline::default();
+    let mut rest = raw;
+    while !rest.is_empty() {
+        if let Some(after) = rest.strip_prefix("**")
+            && let Some(end) = after.find("**").filter(|&end| end > 0)
+        {
+            push_marked(&mut out, &after[..end], Mark::Bold);
+            rest = &after[end + 2..];
+            continue;
+        }
+        if let Some(after) = rest.strip_prefix('`')
+            && let Some(end) = after.find('`').filter(|&end| end > 0)
+        {
+            push_marked(&mut out, &after[..end], Mark::Code);
+            rest = &after[end + 1..];
+            continue;
+        }
+        if let Some(after) = rest.strip_prefix('[')
+            && let Some(close) = after.find("](")
+            && let Some(end) = after[close + 2..].find(')')
+        {
+            push_marked(&mut out, &after[..close], Mark::Link);
+            rest = &after[close + 2 + end + 1..];
+            continue;
+        }
+        let ch = rest.chars().next().expect("rest is not empty");
+        out.text.push(ch);
+        rest = &rest[ch.len_utf8()..];
+    }
+    out
+}
+
+fn push_marked(out: &mut Inline, text: &str, mark: Mark) {
+    let start = out.text.len();
+    out.text.push_str(text);
+    out.marks.push((start, out.text.len(), mark));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn notes_read_as_headings_paragraphs_and_bullets() {
+        let notes = "An intro line\nthat wraps.\n\n### Added\n\n- **New file.** Makes an empty file.\n  Continued here.\n* Second item\n\n## [0.4.0]\nTail.";
+        let blocks = parse_notes(notes);
+        assert_eq!(
+            blocks,
+            vec![
+                NoteBlock::Paragraph(Inline { text: "An intro line that wraps.".into(), marks: vec![] }),
+                NoteBlock::Heading("Added".into()),
+                NoteBlock::Bullet(Inline {
+                    text: "New file. Makes an empty file. Continued here.".into(),
+                    marks: vec![(0, 9, Mark::Bold)],
+                }),
+                NoteBlock::Bullet(Inline { text: "Second item".into(), marks: vec![] }),
+                NoteBlock::Heading("[0.4.0]".into()),
+                NoteBlock::Paragraph(Inline { text: "Tail.".into(), marks: vec![] }),
+            ]
+        );
+    }
+
+    #[test]
+    fn inline_markdown_keeps_its_text_and_drops_markers() {
+        let line = parse_inline("Use `Set as wallpaper`, see [the docs](docs/cloud.md) (#24) – “ok”.");
+        assert_eq!(line.text, "Use Set as wallpaper, see the docs (#24) – “ok”.");
+        assert_eq!(line.marks, vec![(4, 20, Mark::Code), (26, 34, Mark::Link)]);
+        assert_eq!(&line.text[4..20], "Set as wallpaper");
+        assert_eq!(&line.text[26..34], "the docs");
+    }
+
+    #[test]
+    fn unmatched_markers_stay_as_written() {
+        let line = parse_inline("a ** b ` c [d] e");
+        assert_eq!(line.text, "a ** b ` c [d] e");
+        assert!(line.marks.is_empty());
+    }
 
     #[test]
     fn a_server_that_goes_silent_fails_instead_of_hanging() {

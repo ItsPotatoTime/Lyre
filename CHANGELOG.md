@@ -19,6 +19,7 @@ release notes rather than a second copy of them.
 
 ### Fixed
 
+- **Update dialog.** The release notes were cut off after six lines and shown as raw markdown. The dialog now shows them in full, formatted, in a box that scrolls, under a new header with the version you have and the one on offer.
 - **Customize context menu.** Groups open and close on a click instead of on hover, so the list scrolls. It has a tab for files and folders and one for a folder's empty area, and lists every item Lyre's menus show, including Open file location, Sort by and View.
 
 ## [0.4.1]

@@ -136,6 +136,7 @@ const UI_TEXT: TextStyle = TextStyle::new(14.0, 400.0).lh(20.0);
 const ROW_TEXT: TextStyle = TextStyle::new(14.0, 400.0).lh(20.0);
 const TILE_TEXT: TextStyle = TextStyle::new(14.0, 600.0).lh(20.0);
 const GROUP_TEXT: TextStyle = TextStyle::new(14.0, 600.0).lh(20.0);
+const DIALOG_TITLE: TextStyle = TextStyle::new(18.0, 600.0).lh(24.0);
 
 fn c(s: &str) -> Color {
     hex(s).expect("authored hex literal")
@@ -8152,6 +8153,64 @@ fn property_row(p: Paint, label: &str, value: &str) -> El {
         )
 }
 
+/// A version number in a small rounded chip; the offered one in the accent.
+fn version_pill(p: Paint, version: &str, new: bool) -> El {
+    let (fill, line, ink) = if new {
+        (p.accent_fill.alpha(0.18), p.accent.alpha(0.45), p.accent)
+    } else {
+        (p.field, p.field_line, p.secondary)
+    };
+    row()
+        .px(7.0)
+        .py(1.0)
+        .radius(4.0)
+        .fill(fill)
+        .border(p.hair, line)
+        .child(text(version).font(CAPTION).color(ink))
+}
+
+/// The release notes as a scrolling column: section headings, paragraphs and
+/// bulleted items, with bold, code and link text styled inline.
+fn release_notes_el(p: Paint, blocks: &[updates::NoteBlock], max_h: f32) -> El {
+    let prose = |line: &updates::Inline, color: Color| {
+        let spans = line
+            .marks
+            .iter()
+            .map(|&(start, end, mark)| match mark {
+                updates::Mark::Bold => Span::new(start, end).weight(600.0).color(p.text),
+                updates::Mark::Code => Span::new(start, end).mono().bg(p.line, 2.0).color(p.text),
+                updates::Mark::Link => Span::new(start, end).color(p.accent),
+            })
+            .collect::<Vec<_>>();
+        text(line.text.as_str()).font(UI_TEXT).color(color).w_full().wrap().spans(spans)
+    };
+    let mut list = col()
+        .key("update-notes")
+        .w_full()
+        .max_h(max_h)
+        .px(14.0)
+        .py(12.0)
+        .gap(8.0)
+        .scroll(ScrollSpec { stick_bottom: false });
+    for (index, block) in blocks.iter().enumerate() {
+        list = list.child(match block {
+            updates::NoteBlock::Heading(title) => {
+                let heading = text(title.as_str()).font(TILE_TEXT).color(p.text);
+                // Space above a section, not above the first line.
+                if index == 0 { heading } else { heading.mt(6.0) }
+            }
+            updates::NoteBlock::Paragraph(line) => prose(line, p.secondary),
+            updates::NoteBlock::Bullet(line) => row()
+                .w_full()
+                .gap(10.0)
+                .items_start()
+                .child(el().w(5.0).h(5.0).mt(8.0).radius(2.5).fill(p.accent))
+                .child(col().grow(1.0).min_w(0.0).child(prose(line, p.secondary))),
+        });
+    }
+    list
+}
+
 /// The modal dialog: delete confirmation, paste conflict, rename or new folder.
 fn dialog_overlay(s: &App, p: Paint) -> El {
     let Some(dialog) = &s.dialog else {
@@ -8331,14 +8390,64 @@ fn dialog_overlay(s: &App, p: Paint) -> El {
             let busy = s.update_busy;
             let installing = s.update_installing;
             let progress = s.update_progress;
-            let mut panel = base().child(text("Update available").font(TILE_TEXT).color(p.text));
-            if let Some(o) = &offer {
-                panel = panel.child(text(format!("Version {}  →  {}", o.current, o.version)).font(UI_TEXT).color(p.secondary));
-                if let Some(notes) = &o.notes {
-                    if !notes.is_empty() {
-                        panel = panel.child(text(notes.as_str()).font(CAPTION).color(p.tertiary).w_full().max_lines(6));
-                    }
+            let wh = s.rect_window.get()[3];
+            // The notes take what the window can spare around the header and
+            // footer, and scroll past that, so every line can be read.
+            let notes_max_h = if wh > 0.0 { (wh - 300.0).clamp(120.0, 360.0) } else { 300.0 };
+            let mut panel = base().w(480.0).gap(16.0);
+            let mut heading = col().grow(1.0).min_w(0.0).gap(4.0);
+            match &offer {
+                Some(o) => {
+                    heading = heading
+                        .child(text(format!("Lyre {} is available", o.version)).font(DIALOG_TITLE).color(p.text).truncate())
+                        .child(
+                            row()
+                                .gap(6.0)
+                                .items_center()
+                                .child(text("You have").font(CAPTION).color(p.tertiary))
+                                .child(version_pill(p, &o.current, false))
+                                .child(ico(p, Ico::ChevronRight, 12.0, p.tertiary))
+                                .child(version_pill(p, &o.version, true)),
+                        );
                 }
+                None => heading = heading.child(text("Update available").font(DIALOG_TITLE).color(p.text)),
+            }
+            panel = panel.child(
+                row()
+                    .w_full()
+                    .gap(14.0)
+                    .items_center()
+                    .child(
+                        el().w(44.0)
+                            .h(44.0)
+                            .radius(10.0)
+                            .fill(p.accent_fill.alpha(0.16))
+                            .border(p.hair, p.accent.alpha(0.35))
+                            .center()
+                            .child(ico(p, Ico::Downloads, 22.0, p.accent)),
+                    )
+                    .child(heading),
+            );
+            let blocks = offer
+                .as_ref()
+                .and_then(|o| o.notes.as_deref())
+                .map(updates::parse_notes)
+                .unwrap_or_default();
+            if !blocks.is_empty() {
+                panel = panel.child(
+                    col()
+                        .w_full()
+                        .gap(8.0)
+                        .child(text("What's new").font(CAPTION).color(p.secondary))
+                        .child(
+                            col()
+                                .w_full()
+                                .radius(6.0)
+                                .fill(p.field)
+                                .border(p.hair, p.soft_line)
+                                .child(release_notes_el(p, &blocks, notes_max_h)),
+                        ),
+                );
             }
             if busy {
                 let frac = match progress {
@@ -8356,8 +8465,8 @@ fn dialog_overlay(s: &App, p: Paint) -> El {
                 };
                 panel = panel.child(
                     row().w_full().gap(8.0).items_center()
-                        .child(el().w(200.0).h(6.0).radius(3.0).fill(p.line).child(el().w_frac(frac).h_full().radius(3.0).fill(p.accent_fill)))
-                        .child(text(label.as_str()).font(CAPTION).color(p.secondary)),
+                        .child(el().grow(1.0).h(6.0).radius(3.0).fill(p.line).child(el().w_frac(frac).h_full().radius(3.0).fill(p.accent_fill)))
+                        .child(text(label.as_str()).font(CAPTION).color(p.secondary).min_w(56.0)),
                 );
             }
             let mut footer = row().w_full().gap(8.0).items_center();
@@ -13610,6 +13719,22 @@ fn timing(label: &str, since: std::time::Instant) {
     }
 }
 
+/// Release notes for the update dialog's scene, shaped like a real changelog
+/// section so the render shows headings, bullets and a body that scrolls.
+const UPDATE_SCENE_NOTES: &str = "A release that adds type-to-filter, new files and Set as wallpaper, and fixes freezes after sleep and slow permanent deletes.
+
+### Added
+
+- **Filter a folder by typing.** Typing in a folder opens a floating bar at the bottom of the list and narrows it to names containing the text, with matches highlighted and the first one selected so Enter opens it.
+- **New file.** The New menu and the folder background menu can make an empty file as well as a folder.
+- **Set as wallpaper.** Right-clicking a PNG, JPEG, BMP, GIF or WebP picture offers `Set as wallpaper`, on Windows, macOS and most Linux desktops.
+
+### Fixed
+
+- **Freezes and crashes after sleep.** Lyre now recovers when Windows resets or removes the graphics device during sleep, instead of freezing on stale pixels or crashing.
+- **Permanent delete and Empty Recycle Bin.** Both run in the background with progress and can be cancelled. See [docs/cloud.md](docs/cloud.md) for drives.
+- **Title bar on Windows.** The native title bar no longer appears above the tab strip.";
+
 fn main() {
     let start = *PROCESS_START.get_or_init(std::time::Instant::now);
     record_panics();
@@ -13866,7 +13991,7 @@ fn main() {
                 s.update_offer = Some(updates::Offer {
                     version: "0.3.0".into(),
                     current: "0.2.0".into(),
-                    notes: Some("Faster folder loads, real shell icons, and the new search engine.".into()),
+                    notes: Some(UPDATE_SCENE_NOTES.into()),
                     url: "https://example.invalid/lyre.exe".into(),
                     signature: String::new(),
                 });

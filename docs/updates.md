@@ -9,6 +9,11 @@ thread, so the window opens first — and only interrupts when there is somethin
 newer. **More → Check for updates at startup** turns that off (and back on), and
 the update dialog has a **Don't check at startup** link; the choice is remembered.
 
+The dialog shows the release notes in full, in a box that scrolls when they run
+long. They are the release's `CHANGELOG.md` section, and the dialog reads its
+headings, bullets, `**bold**`, `` `code` `` and `[links](url)` (link text only)
+instead of showing the markdown as written.
+
 ## The signature is not optional
 
 Every update is signed, and the build will not install one whose signature does

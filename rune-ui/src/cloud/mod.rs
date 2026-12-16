@@ -6,6 +6,7 @@
 
 pub mod oauth;
 pub mod cache;
+pub mod gdocs;
 pub mod ops;
 pub mod seafile;
 pub mod sync;
@@ -591,6 +592,7 @@ pub fn library_mark(mime: Option<&str>) -> Option<(seafile::Kind, bool)> {
 /// Drop a kept operator, after a disconnect or a failed sign-in.
 pub fn forget_operator(account: &str) {
     seafile::forget(account);
+    gdocs::forget(account);
     if let Ok(mut m) = OPERATORS.lock() {
         m.remove(account);
     }
@@ -695,16 +697,7 @@ pub fn is_google_native(mime: Option<&str>) -> bool {
 /// through their own APIs; the rest only prove they can be listed.
 pub fn info(account: &Account, secrets: &dyn Secrets, clients: &[SavedClient]) -> Result<Info, String> {
     if account.provider.uses_oauth() {
-        let (client_id, secret) = oauth_client(account, secrets, clients)?;
-        let refresh = secrets
-            .get(&account.id, "refresh_token")
-            .ok_or(SIGNED_OUT)?;
-        let (token, rotated) = oauth::refresh(account.provider, &client_id, secret.as_deref(), &refresh)?;
-        if let Some(rotated) = rotated {
-            // Kept so the next launch signs in with the token the service
-            // now expects; the kept operator still holds a valid one.
-            let _ = secrets.set(&account.id, "refresh_token", &rotated);
-        }
+        let token = access_token(account, secrets, clients)?;
         return oauth::about(account.provider, &token);
     }
     if seafile::is_account_drive(account) {
@@ -714,6 +707,19 @@ pub fn info(account: &Account, secrets: &dyn Secrets, clients: &[SavedClient]) -
     let op = operator(account, secrets, clients)?;
     op.list("/").map_err(describe)?;
     Ok(Info { email: None, used: None, total: None })
+}
+
+/// A fresh access token for a drive that signs in through the browser.
+pub fn access_token(account: &Account, secrets: &dyn Secrets, clients: &[SavedClient]) -> Result<String, String> {
+    let (client_id, secret) = oauth_client(account, secrets, clients)?;
+    let refresh = secrets.get(&account.id, "refresh_token").ok_or(SIGNED_OUT)?;
+    let (token, rotated) = oauth::refresh(account.provider, &client_id, secret.as_deref(), &refresh)?;
+    if let Some(rotated) = rotated {
+        // Kept so the next launch signs in with the token the service
+        // now expects; the kept operator still holds a valid one.
+        let _ = secrets.set(&account.id, "refresh_token", &rotated);
+    }
+    Ok(token)
 }
 
 /// Messages from cloud workers, drained by the window.
@@ -731,7 +737,9 @@ pub enum CloudMsg {
     /// A locked library was unlocked, or why not.
     Unlocked { loc: Loc, result: Result<(), String> },
     /// Whether a saved drive path is a folder, for the rail and favorites.
-    Kind { loc: Loc, is_dir: Result<bool, String> },
+    Kind { loc: Loc, is_dir: Result<bool, String>, google: Option<Option<i64>> },
+    /// The page that opens a Google document, or why it was not found.
+    Browse { loc: Loc, result: Result<String, String> },
 }
 
 /// A drive that is ready to be saved, with what was learned connecting to it.

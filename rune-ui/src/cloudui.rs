@@ -475,8 +475,19 @@ fn absorb(s: &mut App) -> bool {
                     Err(e) => s.notice = e,
                 }
             }
-            CloudMsg::Kind { loc, is_dir } => match is_dir {
+            CloudMsg::Browse { loc, result } => match result {
+                Ok(url) => browse(s, &url, loc.name()),
+                Err(e) if cloud::needs_sign_in(&e) => s.notice = e,
+                // Without the id, Drive's search by name is the next best thing.
+                Err(e) => {
+                    let url = format!("https://drive.google.com/drive/search?q={}", url_encode(loc.name()));
+                    browse(s, &url, loc.name());
+                    s.notice = format!("{e} Opened a Drive search for {} instead.", loc.name());
+                }
+            },
+            CloudMsg::Kind { loc, is_dir, google } => match is_dir {
                 Ok(true) => go_remote(s, loc),
+                Ok(false) if google.is_some() => open_google(s, loc, google.flatten()),
                 Ok(false) => open_file(s, &loc.to_uri()),
                 Err(e) => s.notice = e,
             },
@@ -694,13 +705,8 @@ pub(crate) fn open_file_then(s: &mut App, path: &str, then: Then) {
             s.notice = format!("{} is a Google document with no file to hand to an app. Open it in the browser instead.", loc.name());
             return;
         }
-        // OpenDAL does not hand out Drive's file ids, so the browser is sent
-        // to the file by name, which Drive's search finds first.
-        let url = format!("https://drive.google.com/drive/search?q={}", url_encode(loc.name()));
-        s.notice = match cloud::open_url(&url) {
-            Ok(()) => format!("Opened {} in the browser", loc.name()),
-            Err(e) => e,
-        };
+        let modified = s.entries.iter().find(|e| e.path == path).and_then(|e| e.modified_at);
+        open_google(s, loc, modified);
         return;
     }
     // The kept copy opens at once when the drive still has the same file;
@@ -740,19 +746,76 @@ pub(crate) fn open_saved(s: &mut App, path: &str) {
     }
     let (clients, secrets, out) = (s.cloud.clients.clone(), s.cloud.secrets.clone(), sender(s));
     std::thread::spawn(move || {
+        let mut google = None;
         let is_dir = match cloud::resolve(&account, secrets.as_ref(), &clients, &loc) {
             // A library: a locked one opens to its password.
             Ok((_, inner)) if inner.is_root() => Ok(true),
             Err(e) if e == cloud::seafile::LOCKED => Ok(true),
-            Ok((op, inner)) => op
-                .stat(&inner.path)
-                .or_else(|_| op.stat(&inner.dir_path()))
-                .map_err(cloud::describe)
-                .map(|meta| meta.is_dir()),
+            Ok((op, inner)) => op.stat(&inner.path).or_else(|_| op.stat(&inner.dir_path())).map_err(cloud::describe).map(|meta| {
+                // A Google document saved as a pin opens in the browser.
+                if cloud::is_google_native(meta.content_type()) {
+                    google = Some(meta.last_modified().map(|t| t.into_inner().as_second()));
+                }
+                meta.is_dir()
+            }),
             Err(e) => Err(e),
         };
-        out.send(CloudMsg::Kind { loc, is_dir });
+        out.send(CloudMsg::Kind { loc, is_dir, google });
     });
+}
+
+/// Open a Google document in the browser: its id is looked up on a worker,
+/// then `CloudMsg::Browse` opens its page in the account it belongs to.
+fn open_google(s: &mut App, loc: Loc, modified: Option<i64>) {
+    let Some(account) = s.cloud.account(&loc.account).cloned() else { return };
+    let email = match s.cloud.status.get(&account.id) {
+        Some(Status::Ready(info)) => info.email.clone().unwrap_or_else(|| account.email.clone()),
+        _ => account.email.clone(),
+    };
+    let (clients, secrets, out) = (s.cloud.clients.clone(), s.cloud.secrets.clone(), sender(s));
+    s.notice = format!("Opening {} in the browser", loc.name());
+    std::thread::spawn(move || {
+        let result = (|| {
+            let (api, token) = google_api(&account, secrets.as_ref(), &clients)?;
+            let (id, mime) = cloud::gdocs::file_id(&api, &token, &account.id, &loc.path, modified)?;
+            Ok(cloud::gdocs::link(&id, &mime, &email))
+        })();
+        out.send(CloudMsg::Browse { loc, result });
+    });
+}
+
+/// The Drive API and a token for it. Tests answer with a stand-in.
+fn google_api(account: &Account, secrets: &dyn cloud::Secrets, clients: &[SavedClient]) -> Result<(String, String), String> {
+    #[cfg(test)]
+    if let Some(route) = GOOGLE_TEST.lock().unwrap().clone() {
+        return Ok(route);
+    }
+    Ok((cloud::gdocs::API.to_string(), cloud::access_token(account, secrets, clients)?))
+}
+
+#[cfg(test)]
+pub(crate) static GOOGLE_TEST: std::sync::Mutex<Option<(String, String)>> = std::sync::Mutex::new(None);
+
+fn browse(s: &mut App, url: &str, name: &str) {
+    #[cfg(test)]
+    {
+        let _ = name;
+        BROWSED.with(|b| b.borrow_mut().push(url.to_string()));
+    }
+    #[cfg(not(test))]
+    {
+        s.notice = match cloud::open_url(url) {
+            Ok(()) => format!("Opened {name} in the browser"),
+            Err(e) => e,
+        };
+    }
+    #[cfg(test)]
+    let _ = s;
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static BROWSED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
 }
 
 fn url_encode(text: &str) -> String {
@@ -3759,6 +3822,47 @@ mod tests {
         assert!(back.cloud.syncs.is_empty());
         assert!(here.join("cat.jpg").is_file() && here.join("fish.jpg").is_file());
         assert_eq!(cloud::sync::load(&back.cloud.sync_dir, &root.id), cloud::sync::State::default());
+    }
+
+    /// A Google document opens its own page, in the account it belongs to,
+    /// not a Drive search; one of two with the same name opens the one shown.
+    #[test]
+    fn a_google_document_opens_itself() {
+        use cloud::gdocs::mock::{Drive, File, TOKEN};
+        const DOC: &str = "application/vnd.google-apps.document";
+        let drive = Drive::start(vec![
+            File { id: "folder-1", parent: "root", name: "Notes", mime: "application/vnd.google-apps.folder", modified: "2026-01-01T00:00:00Z" },
+            File { id: "doc-a", parent: "folder-1", name: "Minutes", mime: DOC, modified: "2026-02-01T10:00:00Z" },
+            File { id: "doc-b", parent: "folder-1", name: "Minutes", mime: DOC, modified: "2026-03-01T10:00:00Z" },
+        ]);
+        *GOOGLE_TEST.lock().unwrap() = Some((drive.url.clone(), TOKEN.into()));
+        let (mut s, id) = with_drive();
+        s.cloud.accounts.last_mut().unwrap().email = "someone@example.com".into();
+        let path = at(&id, "Notes/Minutes").to_string_lossy().into_owned();
+        // As the listing shows it: a Google document, the later of the two.
+        let mut e = entry_of(&Loc::parse(&at(&id, "Notes").to_string_lossy()).unwrap(), &cloud::Item {
+            name: "Minutes".into(),
+            is_dir: false,
+            size: 0,
+            modified: Some(1_772_359_200),
+            mime: Some(DOC.into()),
+        });
+        e.path = path.clone();
+        s.entries = vec![e];
+        BROWSED.with(|b| b.borrow_mut().clear());
+        open_file(&mut s, &path);
+        settle(&mut s, |_| BROWSED.with(|b| !b.borrow().is_empty()));
+        assert_eq!(
+            BROWSED.with(|b| b.borrow().clone()),
+            vec!["https://docs.google.com/document/d/doc-b/edit?authuser=someone%40example.com".to_string()]
+        );
+        // A document Drive no longer has falls back to a search, and says so.
+        BROWSED.with(|b| b.borrow_mut().clear());
+        open_google(&mut s, Loc::parse(&at(&id, "Notes/Gone").to_string_lossy()).unwrap(), None);
+        settle(&mut s, |_| BROWSED.with(|b| !b.borrow().is_empty()));
+        assert!(BROWSED.with(|b| b.borrow()[0].starts_with("https://drive.google.com/drive/search?q=Gone")));
+        assert!(s.notice.contains("Opened a Drive search"), "{}", s.notice);
+        *GOOGLE_TEST.lock().unwrap() = None;
     }
 
     /// A drive file offers what a local file does: Open with lists apps for

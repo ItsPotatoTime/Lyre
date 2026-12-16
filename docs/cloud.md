@@ -126,8 +126,10 @@ Lyre asks for the `https://www.googleapis.com/auth/drive` scope, uses PKCE, and
 checks the `state` it sent. A Testing app takes up to 100 test users, which is
 plenty for one person's own registration.
 
-Google's own Docs, Sheets and Slides have no file to download; opening one sends
-the browser to Drive's search for its name.
+Google's own Docs, Sheets, Slides, Forms and Drawings have no file to download;
+opening one opens the document itself in the browser, signed in as the drive's
+account. Lyre looks up its Drive id once and remembers it. If Drive no longer
+has it, Lyre says so and opens a Drive search for its name instead.
 
 ## Lyre's own Google client
 

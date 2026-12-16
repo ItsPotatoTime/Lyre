@@ -2701,4 +2701,172 @@ mod tests {
         assert!(is_pinned(&s, &Loc::root(&id).to_uri()));
         assert_eq!(s.cloud.secrets.get(&id, "refresh_token").as_deref(), Some("new"));
     }
+    /// Link a WebDAV drive through the add dialog, as a person would.
+    fn add_dav(s: &mut App, dav: &cloud::davtest::Dav, folder: &str) -> String {
+        std::fs::create_dir_all(dav.root.join(folder)).unwrap();
+        open_add(s);
+        pick(s, Provider::WebDav);
+        let flow = s.cloud.add.as_mut().unwrap();
+        flow.fields[0].text = format!("{}/{folder}", dav.url);
+        flow.fields[1].text = cloud::davtest::USER.into();
+        flow.fields[2].text = cloud::davtest::PASSWORD.into();
+        start_connect(s);
+        settle(s, |s| s.cloud.add.as_ref().is_some_and(|f| f.step != AddStep::Connecting));
+        let flow = s.cloud.add.as_ref().unwrap();
+        assert_eq!(flow.step, AddStep::Name, "{:?}", flow.error);
+        finish_add(s);
+        s.cloud.accounts.last().unwrap().id.clone()
+    }
+
+    fn at(id: &str, path: &str) -> PathBuf {
+        let loc = path.split('/').filter(|p| !p.is_empty()).fold(Loc::root(id), |l, p| l.join(p));
+        PathBuf::from(loc.to_uri())
+    }
+
+    /// Wait for the running job and return what it said.
+    fn finished(s: &mut App) -> String {
+        settle(s, |s| !s.cloud.busy);
+        assert!(!s.cloud.busy, "the job finishes");
+        s.notice.clone()
+    }
+
+    fn listed(s: &mut App, id: &str, path: &str) -> Vec<String> {
+        let loc = Loc::parse(&at(id, path).to_string_lossy()).unwrap();
+        go_remote(s, loc);
+        settle(s, |s| s.cloud.listing.is_none());
+        assert_eq!(s.cloud.list_error, None);
+        let mut names: Vec<String> = s.entries.iter().map(|e| e.name.clone()).collect();
+        names.sort();
+        names
+    }
+
+    /// Every drive action against a real WebDAV server: two accounts on one
+    /// server, a local folder, and the server going away at the end.
+    #[test]
+    fn every_drive_action_works_against_a_webdav_server() {
+        let mut dav = cloud::davtest::Dav::start();
+        let mut s = init_for_tests();
+        let a = add_dav(&mut s, &dav, "alice");
+        let b = add_dav(&mut s, &dav, "bob");
+        assert_eq!(s.cloud.accounts.len(), 2);
+        assert!(matches!(s.cloud.status.get(&a), Some(Status::Ready(_))));
+        // The password went to the keychain, not the settings.
+        assert_eq!(s.cloud.secrets.get(&a, "password").as_deref(), Some(cloud::davtest::PASSWORD));
+        assert!(!s.cloud.accounts[0].options.values().any(|v| v == cloud::davtest::PASSWORD));
+
+        let server_a = dav.root.join("alice");
+        let server_b = dav.root.join("bob");
+        std::fs::write(server_a.join("notes.txt"), b"hello").unwrap();
+        std::fs::create_dir_all(server_a.join("Photos")).unwrap();
+        std::fs::write(server_a.join("Photos").join("beach.jpg"), vec![7u8; 70_000]).unwrap();
+        assert_eq!(listed(&mut s, &a, ""), vec!["Photos", "notes.txt"]);
+        assert_eq!(listed(&mut s, &a, "Photos"), vec!["beach.jpg"]);
+
+        // New folder and rename.
+        start_new_folder(&mut s, &at(&a, ""), "Docs".into());
+        finished(&mut s);
+        assert!(server_a.join("Docs").is_dir(), "{}", s.notice);
+        start_rename(&mut s, &at(&a, "notes.txt"), "todo.txt".into());
+        finished(&mut s);
+        assert!(server_a.join("todo.txt").is_file() && !server_a.join("notes.txt").exists(), "{}", s.notice);
+
+        // This computer to the drive and back, copy and move.
+        let local = std::env::temp_dir().join(format!("lyre-dav-local-{}", cloud::new_account_id()));
+        std::fs::create_dir_all(&local).unwrap();
+        // Removed however the test ends, a failed assertion included.
+        struct Gone(PathBuf);
+        impl Drop for Gone {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _gone = Gone(local.clone());
+        std::fs::write(local.join("report.txt"), b"local").unwrap();
+        start_transfer(&mut s, vec![local.join("report.txt")], false, at(&a, "Docs"));
+        finished(&mut s);
+        assert_eq!(std::fs::read(server_a.join("Docs").join("report.txt")).unwrap(), b"local", "{}", s.notice);
+        assert!(local.join("report.txt").exists(), "a copy leaves the source");
+        start_transfer(&mut s, vec![local.join("report.txt")], true, at(&a, ""));
+        finished(&mut s);
+        assert!(server_a.join("report.txt").is_file() && !local.join("report.txt").exists(), "{}", s.notice);
+        start_transfer(&mut s, vec![at(&a, "todo.txt")], false, local.clone());
+        finished(&mut s);
+        assert_eq!(std::fs::read(local.join("todo.txt")).unwrap(), b"hello", "{}", s.notice);
+        // A name already taken is numbered, as locally.
+        start_transfer(&mut s, vec![local.join("todo.txt")], false, at(&a, ""));
+        finished(&mut s);
+        assert!(server_a.join("todo (2).txt").is_file(), "{}", s.notice);
+
+        // Between two drives: a dragged folder copies, a cut one moves.
+        assert_eq!(same_drive(&[at(&a, "Photos").to_string_lossy().into_owned()], &at(&b, "")), Some(false));
+        assert_eq!(same_drive(&[at(&a, "Photos").to_string_lossy().into_owned()], &at(&a, "Docs")), Some(true));
+        start_transfer(&mut s, vec![at(&a, "Photos")], false, at(&b, ""));
+        finished(&mut s);
+        assert_eq!(std::fs::read(server_b.join("Photos").join("beach.jpg")).unwrap().len(), 70_000, "{}", s.notice);
+        start_transfer(&mut s, vec![at(&a, "Photos")], true, at(&a, "Docs"));
+        finished(&mut s);
+        assert!(server_a.join("Docs").join("Photos").join("beach.jpg").is_file(), "{}", s.notice);
+        assert!(!server_a.join("Photos").exists());
+
+        // WebDAV has no trash, so the dialog calls the delete permanent.
+        assert!(!delete_recoverable(&s, &[at(&b, "Photos")]));
+        start_delete(&mut s, vec![at(&b, "Photos")]);
+        finished(&mut s);
+        assert!(!server_b.join("Photos").exists(), "{}", s.notice);
+
+        // Open: the file comes down to a local copy, and a save goes back up.
+        let copy = local.join("opened").join("todo.txt");
+        start_job(&mut s, ops::Job::Download { loc: Loc::parse(&at(&a, "todo.txt").to_string_lossy()).unwrap(), to: copy.clone() }, 1);
+        finished(&mut s);
+        assert_eq!(std::fs::read(&copy).unwrap(), b"hello", "{}", s.notice);
+        let modified = std::fs::metadata(&copy).and_then(|m| m.modified()).ok();
+        s.cloud.opened.push(Opened { loc: Loc::parse(&at(&a, "todo.txt").to_string_lossy()).unwrap(), path: copy.clone(), modified });
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&copy, b"edited in its app").unwrap();
+        s.cloud.opened_checked = Instant::now() - std::time::Duration::from_secs(3);
+        assert!(watch_opened(&mut s), "a saved copy is noticed");
+        finished(&mut s);
+        assert_eq!(std::fs::read(server_a.join("todo.txt")).unwrap(), b"edited in its app", "{}", s.notice);
+
+        // Nickname and pin, kept across a restart that reconnects the drives.
+        begin_nickname(&mut s, 0);
+        s.cloud.nickname.as_mut().unwrap().1.text = "Home server".into();
+        commit_nickname(&mut s);
+        toggle_pin_drive(&mut s, 0);
+        toggle_pin(&mut s, &at(&a, "Docs").to_string_lossy());
+        let mut back = restarted(&s);
+        back.cloud.secrets = s.cloud.secrets.clone();
+        assert_eq!(back.cloud.accounts, s.cloud.accounts);
+        assert!(is_pinned(&back, &Loc::root(&a).to_uri()));
+        refresh_drives(&mut back, true);
+        settle(&mut back, |s| s.cloud.status.values().all(|st| !matches!(st, Status::Connecting)));
+        assert!(matches!(back.cloud.status.get(&a), Some(Status::Ready(_))), "{:?}", back.cloud.status.get(&a));
+        assert_eq!(listed(&mut back, &a, "Docs"), vec!["Photos", "report.txt"]);
+        toggle_pin_drive(&mut back, 0);
+        assert!(!is_pinned(&back, &Loc::root(&a).to_uri()));
+
+        // The server goes away: the card says so and nothing hangs.
+        dav.stop();
+        cloud::forget_operator(&a);
+        refresh_drives(&mut back, true);
+        settle(&mut back, |s| s.cloud.status.values().all(|st| !matches!(st, Status::Connecting)));
+        assert!(matches!(back.cloud.status.get(&a), Some(Status::Failed(_))), "{:?}", back.cloud.status.get(&a));
+        // Still showing Docs from before, so Refresh reads it again.
+        reload(&mut back);
+        settle(&mut back, |s| s.cloud.listing.is_none());
+        assert!(back.cloud.list_error.is_some());
+        // An action on it fails within seconds; it used to wait over a minute
+        // while every lookup retried before the job gave up.
+        let began = Instant::now();
+        start_rename(&mut back, &at(&a, "todo.txt"), "x.txt".into());
+        let said = finished(&mut back);
+        assert!(!said.starts_with("Renamed"), "{said}");
+        assert!(began.elapsed() < std::time::Duration::from_secs(20), "took {:?}", began.elapsed());
+
+        // Disconnect takes the account, its password and its pins away.
+        disconnect(&mut back, &a);
+        assert!(back.cloud.account(&a).is_none());
+        assert_eq!(back.cloud.secrets.get(&a, "password"), None);
+        assert!(!is_pinned(&back, &at(&a, "Docs").to_string_lossy()));
+    }
 }

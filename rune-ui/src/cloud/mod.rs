@@ -6,6 +6,8 @@
 
 pub mod oauth;
 pub mod ops;
+#[cfg(test)]
+pub mod davtest;
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -501,7 +503,15 @@ pub fn build(provider: Provider, kv: Vec<(String, String)>) -> Result<opendal::b
     let op = opendal::Operator::via_iter(provider.scheme(), kv).map_err(describe)?;
     let op = op
         .layer(opendal::layers::TimeoutLayer::new().with_timeout(std::time::Duration::from_secs(60)))
-        .layer(opendal::layers::RetryLayer::new().with_max_times(3));
+        // Short waits: a drive that does not answer should say so in seconds,
+        // not after the default backoff of one, two and four seconds a call.
+        .layer(
+            opendal::layers::RetryLayer::new()
+                .with_max_times(3)
+                .with_min_delay(std::time::Duration::from_millis(250))
+                .with_max_delay(std::time::Duration::from_secs(2))
+                .with_jitter(),
+        );
     opendal::blocking::Operator::new(op).map_err(describe)
 }
 

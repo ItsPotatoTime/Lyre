@@ -168,15 +168,25 @@ impl Work {
             End::Cloud(l) if l.is_root() => Ok(true),
             End::Cloud(l) => {
                 let op = self.ctx.op(&l.account)?;
-                if op.stat(&l.dir_path()).is_ok_and(|m| m.is_dir()) {
-                    return Ok(true);
+                // Only "not found" means "not this kind": any other failure, a
+                // server that does not answer most of all, ends the job at once.
+                match op.stat(&l.dir_path()) {
+                    Ok(m) if m.is_dir() => return Ok(true),
+                    Err(e) if e.kind() != opendal::ErrorKind::NotFound => return Err(describe(e)),
+                    _ => {}
                 }
-                if let Ok(m) = op.stat(&l.path) {
-                    return Ok(m.is_dir());
+                match op.stat(&l.path) {
+                    Ok(m) => return Ok(m.is_dir()),
+                    Err(e) if e.kind() != opendal::ErrorKind::NotFound => return Err(describe(e)),
+                    Err(_) => {}
                 }
                 // Object stores have no folders of their own, only names that
                 // share a prefix: one is a folder when something is listed in it.
-                Ok(op.list(&l.dir_path()).is_ok_and(|items| items.iter().any(|i| i.path() != l.dir_path())))
+                match op.list(&l.dir_path()) {
+                    Ok(items) => Ok(items.iter().any(|i| i.path() != l.dir_path())),
+                    Err(e) if e.kind() == opendal::ErrorKind::NotFound => Ok(false),
+                    Err(e) => Err(describe(e)),
+                }
             }
         }
     }
@@ -186,7 +196,7 @@ impl Work {
             End::Local(p) => Ok(p.exists()),
             End::Cloud(l) => {
                 let op = self.ctx.op(&l.account)?;
-                Ok(op.exists(&l.path).unwrap_or(false) || op.exists(&l.dir_path()).unwrap_or(false))
+                Ok(op.exists(&l.path).map_err(describe)? || op.exists(&l.dir_path()).map_err(describe)?)
             }
         }
     }

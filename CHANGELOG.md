@@ -22,6 +22,7 @@ release notes rather than a second copy of them.
 - **Update dialog.** The release notes were cut off after six lines and shown as raw markdown. The dialog now shows them in full, formatted, in a box that scrolls, under a new header with the version you have and the one on offer.
 - **Text on blue buttons in dark mode.** Install, Delete, Done and the other primary buttons, selected chips and tick boxes drew dark navy text on the blue fill, which was hard to read. It is white now.
 - **Google documents open themselves.** A Google Doc, Sheet or Slides file in a drive opens its own page in the drive's account, not a Drive search.
+- **File types and icons.** Files in a cloud drive showed drawn stand-in icons (a random coloured square for each program), and both there and on disk the Type column named a broad kind, so a JPEG or an SVG read "PNG File". Types now read as Explorer names them (by extension elsewhere), and drive files get the system's icon for their type, or their own once opened.
 - **Settings across windows.** A setting changed in one Lyre window, such as the context menu customization, was put back by another open window (an installed copy beside a development build, say) whenever that window saved anything. Each window now writes only what it changed.
 - **Customize context menu.** Groups open and close on a click instead of on hover, so the list scrolls. It has a tab for files and folders and one for a folder's empty area, and lists every item Lyre's menus show, including Open file location, Sort by and View.
 

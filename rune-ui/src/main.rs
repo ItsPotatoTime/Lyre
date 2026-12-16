@@ -335,6 +335,78 @@ fn kind_label(k: Kind) -> &'static str {
     }
 }
 
+/// The Type column's text for a file: the system's own name for its type (as
+/// Explorer shows it), else a name by extension, else the kind's.
+pub(crate) fn type_label_for(name: &str, is_dir: bool, kind: Kind) -> String {
+    if is_dir {
+        return kind_label(Kind::Folder).to_string();
+    }
+    if let Some(system) = imagery::type_name(name) {
+        return system;
+    }
+    let ext = Path::new(name).extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).unwrap_or_default();
+    let known = match ext.as_str() {
+        "jpg" | "jpeg" | "jfif" => "JPEG image",
+        "png" => "PNG image",
+        "gif" => "GIF image",
+        "svg" => "SVG image",
+        "webp" => "WebP image",
+        "bmp" => "BMP image",
+        "heic" | "heif" => "HEIF image",
+        "tif" | "tiff" => "TIFF image",
+        "ico" => "Icon",
+        "mp4" | "m4v" => "MP4 video",
+        "mkv" => "Matroska video",
+        "mov" => "QuickTime video",
+        "webm" => "WebM video",
+        "avi" => "AVI video",
+        "mp3" => "MP3 audio",
+        "wav" => "WAV audio",
+        "flac" => "FLAC audio",
+        "ogg" | "opus" => "Ogg audio",
+        "m4a" => "MPEG-4 audio",
+        "pdf" => "PDF document",
+        "doc" | "docx" => "Word document",
+        "xls" | "xlsx" => "Excel spreadsheet",
+        "ppt" | "pptx" => "PowerPoint presentation",
+        "odt" => "OpenDocument text",
+        "ods" => "OpenDocument spreadsheet",
+        "odp" => "OpenDocument presentation",
+        "txt" | "log" => "Text document",
+        "md" => "Markdown document",
+        "html" | "htm" => "HTML document",
+        "css" => "CSS stylesheet",
+        "js" | "mjs" => "JavaScript file",
+        "ts" => "TypeScript file",
+        "json" => "JSON file",
+        "xml" => "XML document",
+        "csv" => "CSV file",
+        "rs" => "Rust source file",
+        "py" => "Python script",
+        "sh" => "Shell script",
+        "zip" => "ZIP archive",
+        "7z" => "7-Zip archive",
+        "rar" => "RAR archive",
+        "tar" => "Tar archive",
+        "gz" | "tgz" => "Gzip archive",
+        "exe" => "Application",
+        "msi" => "Windows Installer package",
+        "dll" => "Application extension",
+        "lnk" => "Shortcut",
+        "iso" => "Disc image",
+        "deb" => "Debian package",
+        "appimage" => "AppImage application",
+        _ => "",
+    };
+    if !known.is_empty() {
+        known.to_string()
+    } else if !ext.is_empty() && kind == Kind::Other {
+        format!("{} File", ext.to_ascii_uppercase())
+    } else {
+        kind_label(kind).to_string()
+    }
+}
+
 /// Installers are the one place Explorer shows a different mark per file; a
 /// stable name hash stands in for each application's own icon.
 fn app_color(name: &str) -> &'static str {
@@ -652,6 +724,8 @@ struct IconJob {
     key: String,
     path: String,
     is_dir: bool,
+    /// Look the icon up by the name's type alone, reading no file.
+    by_type: bool,
     px: u32,
 }
 
@@ -1591,7 +1665,7 @@ pub(crate) fn scan_until(
                 size: if is_dir { 0 } else { meta.len() },
                 modified,
                 modified_at,
-                type_label: kind_label(kind).to_string(),
+                type_label: type_label_for(&name, is_dir, kind),
                 kind,
                 hidden,
                 system,
@@ -2151,6 +2225,7 @@ fn refresh_recent(s: &mut App) {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.clone());
         let kind = classify(&name, false);
+        let type_label = type_label_for(&name, false, kind);
         let modified_at = meta.modified().ok().and_then(metadata::system_time_to_secs);
         let modified = modified_at.map(format_time).unwrap_or_default();
         entries.push(Entry {
@@ -2160,7 +2235,7 @@ fn refresh_recent(s: &mut App) {
             size: meta.len(),
             modified,
             modified_at,
-            type_label: kind_label(kind).to_string(),
+            type_label,
             kind,
             hidden: false,
             system: false,
@@ -3048,6 +3123,7 @@ fn apply_bin_items(s: &mut App, items: Vec<fileops::BinItem>) {
             .unwrap_or_else(|| item.original.to_string_lossy().into_owned());
         let is_dir = item.is_dir;
         let kind = classify(&name, is_dir);
+        let type_label = type_label_for(&name, is_dir, kind);
         let modified_at = metadata::system_time_to_secs(item.when);
         let modified = modified_at.map(format_time).unwrap_or_default();
         entries.push(Entry {
@@ -3057,7 +3133,7 @@ fn apply_bin_items(s: &mut App, items: Vec<fileops::BinItem>) {
             size: item.size,
             modified,
             modified_at,
-            type_label: kind_label(kind).to_string(),
+            type_label,
             kind,
             hidden: false,
             system: false,
@@ -3474,7 +3550,11 @@ fn init() -> App {
     std::thread::spawn(move || {
         imagery::prepare_thread();
         while let Ok(job) = icon_jobs.recv() {
-            let picture = imagery::icon_rgba(&job.path, job.is_dir, job.px);
+            let picture = if job.by_type {
+                imagery::type_icon_rgba(&job.path, job.px)
+            } else {
+                imagery::icon_rgba(&job.path, job.is_dir, job.px)
+            };
             if icon_done.send(IconDone { key: job.key, picture }).is_err() {
                 break;
             }
@@ -4419,7 +4499,7 @@ fn file_glyph(e: &Entry, p: Paint, size: f32) -> El {
     match e.kind {
         Kind::App => app_glyph(&e.name, size, p),
         Kind::Archive => {
-            if e.type_label == "ZIP File" {
+            if e.name.to_ascii_lowercase().ends_with(".zip") {
                 seven_zip(size)
             } else {
                 archive_folder(size, p)
@@ -4471,6 +4551,30 @@ fn icon_key(e: &Entry) -> String {
     }
 }
 
+/// Where a drive file's icon comes from: its kept copy once it has one (so an
+/// app shows its own icon), else its type by extension, as Explorer shows a
+/// file it has not read. Folders and Google's own documents keep their drawn
+/// marks. Returns the cache key, the path, and whether to go by type alone.
+fn cloud_icon_source(s: &App, e: &Entry) -> Option<(String, String, bool)> {
+    if e.is_dir || e.type_label.starts_with("Google ") {
+        return None;
+    }
+    let loc = cloud::Loc::parse(&e.path)?;
+    let copy = cloud::cache::copy_path(&s.cloud.cache_root, &loc);
+    let ext = Path::new(&e.name).extension().and_then(|x| x.to_str()).unwrap_or("").to_ascii_lowercase();
+    if copy.is_file() {
+        let path = copy.to_string_lossy().into_owned();
+        let own = matches!(ext.as_str(), "exe" | "ico" | "lnk" | "scr" | "dll" | "icl" | "cpl");
+        let key = if own { format!("file:{path}") } else if ext.is_empty() { "file:none".into() } else { format!("ext:{ext}") };
+        return Some((key, path, false));
+    }
+    if cfg!(windows) {
+        let key = if ext.is_empty() { "type:none".into() } else { format!("type:{ext}") };
+        return Some((key, e.name.clone(), true));
+    }
+    None
+}
+
 /// The entry's real shell icon at `size`, falling back to the drawn glyph when the
 /// platform supplies none (or the path is only a fixture). A cache miss queues
 /// the extraction on the icon worker and draws the glyph meanwhile; `poll`
@@ -4500,10 +4604,14 @@ fn sync_badge(icon: El, badge: cloudui::Badge, p: Paint, size: f32) -> El {
 }
 
 fn entry_icon_plain(s: &App, e: &Entry, p: Paint, size: f32) -> El {
-    if cloud::is_cloud(&e.path) {
-        return file_glyph(e, p, size);
-    }
-    let key = icon_key(e);
+    let (key, path, by_type) = if cloud::is_cloud(&e.path) {
+        match cloud_icon_source(s, e) {
+            Some(source) => source,
+            None => return file_glyph(e, p, size),
+        }
+    } else {
+        (icon_key(e), e.path.clone(), false)
+    };
     let pixels = {
         let mut cache = s.icon_cache.borrow_mut();
         if let Some(px) = cache.get(&key) {
@@ -4514,8 +4622,9 @@ fn entry_icon_plain(s: &App, e: &Entry, p: Paint, size: f32) -> El {
             s.icons_pending.set(s.icons_pending.get() + 1);
             let _ = s.icon_tx.send(IconJob {
                 key,
-                path: e.path.clone(),
+                path,
                 is_dir: e.is_dir,
+                by_type,
                 px: (size.ceil() as u32).max(32),
             });
             px
@@ -13217,6 +13326,7 @@ fn sweep_images(root: &Path, limit: usize, max_depth: usize) -> Vec<Entry> {
                 }
                 let modified_at = meta.modified().ok().and_then(metadata::system_time_to_secs);
                 let modified = modified_at.map(format_time).unwrap_or_default();
+                let type_label = type_label_for(&name, false, kind);
                 out.push(Entry {
                     name,
                     path: item.path().to_string_lossy().into_owned(),
@@ -13224,7 +13334,7 @@ fn sweep_images(root: &Path, limit: usize, max_depth: usize) -> Vec<Entry> {
                     size: meta.len(),
                     modified,
                     modified_at,
-                    type_label: kind_label(kind).to_string(),
+                    type_label,
                     kind,
                     hidden: false,
                     system: false,
@@ -14032,6 +14142,7 @@ fn main() {
             ("cloud-add", |s| cloudui::scene(s, "add")),
             ("cloud-google", |s| cloudui::scene(s, "google")),
             ("cloud-remote", |s| cloudui::scene(s, "remote")),
+            ("cloud-files", |s| cloudui::scene(s, "files")),
             ("list", |s| {
                 load(s, Fixture::Downloads);
                 s.mode = Mode::List;

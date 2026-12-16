@@ -353,7 +353,7 @@ fn entry_of(folder: &Loc, item: &cloud::Item) -> Entry {
         size: item.size,
         modified: item.modified.map(format_time).unwrap_or_default(),
         modified_at: item.modified,
-        type_label: native.clone().unwrap_or_else(|| kind_label(kind).to_string()),
+        type_label: native.clone().unwrap_or_else(|| type_label_for(&item.name, item.is_dir, kind)),
         kind: match native.as_deref() {
             Some("Google Docs") => Kind::Document,
             Some("Google Sheets") => Kind::Sheet,
@@ -3326,6 +3326,25 @@ pub(crate) fn scene(s: &mut App, which: &str) {
             s.cloud.listing = None;
             refresh_visible(s);
         }
+        // Files of many types in a drive folder: each should look as it would here.
+        "files" => {
+            let account = mock(Provider::Memory, "Work", "");
+            let op = cloud::memory_drive(&account.id);
+            for name in [
+                "Setup.exe", "logo.svg", "photo.jpg", "screenshot.png", "index.html", "data.json", "slides.pptx", "letter.docx", "archive.zip",
+            ] {
+                let _ = op.write(&format!("Downloads/{name}"), vec![0u8; 1_000 + name.len() * 37]);
+            }
+            let id = account.id.clone();
+            s.cloud.accounts.push(account);
+            let loc = Loc::root(&id).join("Downloads");
+            show_remote(s, loc.clone());
+            if let Ok(items) = cloud::list(&op, &loc) {
+                s.entries = items.iter().map(|item| entry_of(&loc, item)).collect();
+            }
+            s.cloud.listing = None;
+            refresh_visible(s);
+        }
         _ => {}
     }
 }
@@ -3863,6 +3882,42 @@ mod tests {
         assert!(BROWSED.with(|b| b.borrow()[0].starts_with("https://drive.google.com/drive/search?q=Gone")));
         assert!(s.notice.contains("Opened a Drive search"), "{}", s.notice);
         *GOOGLE_TEST.lock().unwrap() = None;
+    }
+
+    /// A drive file is named and drawn as the same file here would be: by its
+    /// own type, not by a broad kind (a JPEG and an SVG were both "PNG File"),
+    /// with the system's icon for its type, and its own once it is kept here.
+    #[test]
+    fn drive_files_look_like_files_here() {
+        let (mut s, id) = with_drive();
+        let _gone = Gone(s.cloud.cache_root.clone());
+        let folder = Loc::root(&id);
+        let item = |name: &str| cloud::Item { name: name.into(), is_dir: false, size: 10, modified: None, mime: None };
+        let label = |name: &str| entry_of(&folder, &item(name)).type_label;
+        let (jpg, svg, png) = (label("photo.jpg"), label("logo.svg"), label("shot.png"));
+        assert_ne!(jpg, png, "a JPEG is not a PNG");
+        assert_ne!(svg, png, "an SVG is not a PNG");
+        assert_eq!(jpg, type_label_for("photo.jpg", false, Kind::Image), "as a local file of that type");
+        assert_eq!(label("Setup.exe"), type_label_for("Setup.exe", false, Kind::App));
+        assert_eq!(entry_of(&folder, &cloud::Item { name: "Docs".into(), is_dir: true, size: 0, modified: None, mime: None }).type_label, "File folder");
+
+        let exe = entry_of(&folder, &item("Setup.exe"));
+        if cfg!(windows) {
+            // Not read yet: the system's icon for the type, with no file read.
+            assert_eq!(cloud_icon_source(&s, &exe), Some(("type:exe".into(), "Setup.exe".into(), true)));
+        } else {
+            assert_eq!(cloud_icon_source(&s, &exe), None);
+        }
+        // Kept here: its own icon, from the copy.
+        let copy = cloud::cache::copy_path(&s.cloud.cache_root, &Loc::parse(&exe.path).unwrap());
+        std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
+        std::fs::write(&copy, b"MZ").unwrap();
+        let path = copy.to_string_lossy().into_owned();
+        assert_eq!(cloud_icon_source(&s, &exe), Some((format!("file:{path}"), path, false)));
+        // Folders and Google's own documents keep their drawn marks.
+        let doc = entry_of(&folder, &cloud::Item { mime: Some("application/vnd.google-apps.document".into()), ..item("Plan") });
+        assert_eq!(cloud_icon_source(&s, &doc), None);
+        s.entries.clear();
     }
 
     /// A drive file offers what a local file does: Open with lists apps for

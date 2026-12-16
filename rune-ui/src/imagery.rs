@@ -19,6 +19,46 @@ pub fn icon_rgba(path: &str, _is_dir: bool, px: u32) -> Option<(u32, u32, Vec<u8
     rune::image::app_icon_rgba(Path::new(path), px.max(1)).ok()
 }
 
+/// The icon files of this name's type have, by extension alone: no file is
+/// read, so an executable gets the generic application icon.
+#[cfg(target_os = "windows")]
+pub fn type_icon_rgba(name: &str, px: u32) -> Option<(u32, u32, Vec<u8>)> {
+    win::type_icon(name, px)
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn type_icon_rgba(_name: &str, _px: u32) -> Option<(u32, u32, Vec<u8>)> {
+    None
+}
+
+/// What a file of this name is called, as the system says it by its extension
+/// alone ("JPEG image", "Microsoft Word Document"), or None when the system
+/// has no name of its own for it. Remembered per extension.
+pub fn type_name(name: &str) -> Option<String> {
+    use std::collections::HashMap;
+    use std::sync::{LazyLock, Mutex};
+    static NAMES: LazyLock<Mutex<HashMap<String, Option<String>>>> = LazyLock::new(Default::default);
+    let ext = Path::new(name).extension()?.to_str()?.to_ascii_lowercase();
+    if let Some(known) = NAMES.lock().ok().and_then(|m| m.get(&ext).cloned()) {
+        return known;
+    }
+    let found = system_type_name(&ext);
+    if let Ok(mut m) = NAMES.lock() {
+        m.insert(ext, found.clone());
+    }
+    found
+}
+
+#[cfg(target_os = "windows")]
+fn system_type_name(ext: &str) -> Option<String> {
+    win::type_name(ext)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn system_type_name(_ext: &str) -> Option<String> {
+    None
+}
+
 /// One icon out of a program, DLL or icon file at about `px` pixels, as an
 /// association names it (`file,index`). A negative index is a resource id, as
 /// in the registry's icon locations.
@@ -220,6 +260,32 @@ mod win {
         let picture = unsafe { hicon_rgba(icon) };
         unsafe { DestroyIcon(icon) };
         picture
+    }
+
+    pub fn type_icon(name: &str, _px: u32) -> Option<(u32, u32, Vec<u8>)> {
+        query(name, FILE_ATTRIBUTE_NORMAL, SHGFI_ICON | SHGFI_LARGEICON | SHGFI_USEFILEATTRIBUTES)
+    }
+
+    /// The shell's name for a file type, by extension only (no file is read).
+    pub fn type_name(ext: &str) -> Option<String> {
+        const SHGFI_TYPENAME: u32 = 0x0000_0400;
+        let wide_path = wide(&format!("file.{ext}"));
+        let mut info: ShFileInfoW = unsafe { std::mem::zeroed() };
+        let result = unsafe {
+            SHGetFileInfoW(
+                wide_path.as_ptr(),
+                FILE_ATTRIBUTE_NORMAL,
+                &mut info,
+                std::mem::size_of::<ShFileInfoW>() as u32,
+                SHGFI_TYPENAME | SHGFI_USEFILEATTRIBUTES,
+            )
+        };
+        if result == 0 {
+            return None;
+        }
+        let len = info.sz_type_name.iter().position(|&c| c == 0).unwrap_or(info.sz_type_name.len());
+        let name = String::from_utf16_lossy(&info.sz_type_name[..len]).trim().to_string();
+        (!name.is_empty()).then_some(name)
     }
 
     /// One `SHGetFileInfoW` call, as RGBA.

@@ -91,11 +91,19 @@ jobs:
 
       - name: Build lyre-rune
         if: matrix.platform != 'macos'
+        # Lyre's own Google client (docs/cloud.md). Without these secrets the build
+        # still succeeds and Google Drive asks for the person's own client ID.
+        env:
+          LYRE_GOOGLE_CLIENT_ID: ${{ secrets.LYRE_GOOGLE_CLIENT_ID }}
+          LYRE_GOOGLE_CLIENT_SECRET: ${{ secrets.LYRE_GOOGLE_CLIENT_SECRET }}
         # --workspace also builds lyre_dialog.dll, which the Windows installer ships.
         run: cargo build --release --manifest-path rune-ui/Cargo.toml --workspace
 
       - name: Build lyre-rune (universal)
         if: matrix.platform == 'macos'
+        env:
+          LYRE_GOOGLE_CLIENT_ID: ${{ secrets.LYRE_GOOGLE_CLIENT_ID }}
+          LYRE_GOOGLE_CLIENT_SECRET: ${{ secrets.LYRE_GOOGLE_CLIENT_SECRET }}
         run: |
           cargo build --release --manifest-path rune-ui/Cargo.toml --target aarch64-apple-darwin
           cargo build --release --manifest-path rune-ui/Cargo.toml --target x86_64-apple-darwin

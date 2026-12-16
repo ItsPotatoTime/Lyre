@@ -11,6 +11,10 @@
 //! `Icon=`, both of which the packaging already writes.
 
 fn main() {
+    // Lyre's own Google client is compiled in from these (see docs/cloud.md);
+    // a change to either rebuilds, and a build without them still works.
+    println!("cargo:rerun-if-env-changed=LYRE_GOOGLE_CLIENT_ID");
+    println!("cargo:rerun-if-env-changed=LYRE_GOOGLE_CLIENT_SECRET");
     #[cfg(windows)]
     {
         // The `.rc` is beside this crate's manifest, so its icon path climbs one

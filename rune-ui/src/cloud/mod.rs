@@ -161,6 +161,10 @@ pub struct Account {
     pub email: String,
     /// Non-secret connection settings: server address, bucket, user name.
     pub options: BTreeMap<String, String>,
+    /// Signed in through the Google client built into this copy of Lyre, rather
+    /// than one the person registered. Refreshing has to use the same client.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub builtin: bool,
 }
 
 impl Account {
@@ -181,6 +185,53 @@ impl Account {
 pub struct SavedClient {
     pub provider: Provider,
     pub client_id: String,
+}
+
+/// Lyre's own Google client, compiled in from the build environment
+/// (`LYRE_GOOGLE_CLIENT_ID`, `LYRE_GOOGLE_CLIENT_SECRET`) and never kept in the
+/// repository. A build without both falls back to the person's own client.
+/// Google treats a desktop client's secret as public: anyone can read it out of
+/// a shipped binary, and PKCE, not the secret, is what protects the sign-in.
+pub fn builtin_google() -> Option<(&'static str, &'static str)> {
+    builtin_pair(option_env!("LYRE_GOOGLE_CLIENT_ID"), option_env!("LYRE_GOOGLE_CLIENT_SECRET"))
+}
+
+fn builtin_pair(id: Option<&'static str>, secret: Option<&'static str>) -> Option<(&'static str, &'static str)> {
+    let (id, secret) = (id?.trim(), secret?.trim());
+    (!id.is_empty() && !secret.is_empty()).then_some((id, secret))
+}
+
+/// What a drive signed in through a built-in client says in a build without one.
+pub const NO_BUILTIN: &str = "This copy of Lyre has no built-in Google sign-in. Sign in again with your own client ID.";
+
+/// Whether a drive's error is cured by signing in again.
+pub fn needs_sign_in(error: &str) -> bool {
+    error == SIGNED_OUT || error == NO_BUILTIN
+}
+
+/// The OAuth client an account refreshes through: the built-in one it was
+/// signed in with, or the person's own, whose secret is in the keychain.
+fn oauth_client(account: &Account, secrets: &dyn Secrets, clients: &[SavedClient]) -> Result<(String, Option<String>), String> {
+    oauth_client_with(account, secrets, clients, builtin_google())
+}
+
+fn oauth_client_with(
+    account: &Account,
+    secrets: &dyn Secrets,
+    clients: &[SavedClient],
+    builtin: Option<(&str, &str)>,
+) -> Result<(String, Option<String>), String> {
+    if account.builtin {
+        return match (account.provider, builtin) {
+            (Provider::GoogleDrive, Some((id, secret))) => Ok((id.to_string(), Some(secret.to_string()))),
+            _ => Err(NO_BUILTIN.into()),
+        };
+    }
+    let client = clients
+        .iter()
+        .find(|c| c.provider == account.provider)
+        .ok_or_else(|| format!("{} needs its app registration again. Sign in again to set it.", account.provider.label()))?;
+    Ok((client.client_id.clone(), secrets.get(&client_key(account.provider), "client_secret")))
 }
 
 /// A fresh account id: unique per machine, never reused, and safe in a URI.
@@ -416,15 +467,12 @@ pub fn config(account: &Account, secrets: &dyn Secrets, clients: &[SavedClient])
         .map(|(k, v)| (k.clone(), v.trim().to_string()))
         .collect();
     if account.provider.uses_oauth() {
-        let client = clients
-            .iter()
-            .find(|c| c.provider == account.provider)
-            .ok_or_else(|| format!("{} needs its app registration again. Add the drive again to set it.", account.provider.label()))?;
+        let (client_id, client_secret) = oauth_client(account, secrets, clients)?;
         let refresh = secrets
             .get(&account.id, "refresh_token")
             .ok_or(SIGNED_OUT)?;
-        kv.push(("client_id".into(), client.client_id.clone()));
-        if let Some(secret) = secrets.get(&client_key(account.provider), "client_secret") {
+        kv.push(("client_id".into(), client_id));
+        if let Some(secret) = client_secret {
             kv.push(("client_secret".into(), secret));
         }
         kv.push(("refresh_token".into(), refresh));
@@ -578,15 +626,11 @@ pub fn is_google_native(mime: Option<&str>) -> bool {
 /// through their own APIs; the rest only prove they can be listed.
 pub fn info(account: &Account, secrets: &dyn Secrets, clients: &[SavedClient]) -> Result<Info, String> {
     if account.provider.uses_oauth() {
-        let client = clients
-            .iter()
-            .find(|c| c.provider == account.provider)
-            .ok_or("The app registration for this drive is missing.")?;
-        let secret = secrets.get(&client_key(account.provider), "client_secret");
+        let (client_id, secret) = oauth_client(account, secrets, clients)?;
         let refresh = secrets
             .get(&account.id, "refresh_token")
             .ok_or(SIGNED_OUT)?;
-        let (token, rotated) = oauth::refresh(account.provider, &client.client_id, secret.as_deref(), &refresh)?;
+        let (token, rotated) = oauth::refresh(account.provider, &client_id, secret.as_deref(), &refresh)?;
         if let Some(rotated) = rotated {
             // Kept so the next launch signs in with the token the service
             // now expects; the kept operator still holds a valid one.
@@ -736,10 +780,10 @@ mod tests {
         options.insert("endpoint".to_string(), "https://dav.example.com".to_string());
         options.insert("username".to_string(), "kim".to_string());
         let accounts = vec![
-            Account { id: "g1".into(), provider: Provider::GoogleDrive, nickname: "Work".into(), email: "kim@example.com".into(), options: BTreeMap::new() },
-            Account { id: "g2".into(), provider: Provider::GoogleDrive, nickname: String::new(), email: "kim.home@example.com".into(), options: BTreeMap::new() },
-            Account { id: "w1".into(), provider: Provider::WebDav, nickname: "Nextcloud".into(), email: "kim".into(), options },
-            Account { id: "m1".into(), provider: Provider::Memory, nickname: "Scratch".into(), email: String::new(), options: BTreeMap::new() },
+            Account { id: "g1".into(), provider: Provider::GoogleDrive, nickname: "Work".into(), email: "kim@example.com".into(), options: BTreeMap::new(), builtin: false },
+            Account { id: "g2".into(), provider: Provider::GoogleDrive, nickname: String::new(), email: "kim.home@example.com".into(), options: BTreeMap::new(), builtin: false },
+            Account { id: "w1".into(), provider: Provider::WebDav, nickname: "Nextcloud".into(), email: "kim".into(), options, builtin: false },
+            Account { id: "m1".into(), provider: Provider::Memory, nickname: "Scratch".into(), email: String::new(), options: BTreeMap::new(), builtin: false },
         ];
         let clients = vec![SavedClient { provider: Provider::GoogleDrive, client_id: "123.apps.googleusercontent.com".into() }];
         {
@@ -763,13 +807,13 @@ mod tests {
         let mut options = BTreeMap::new();
         options.insert("endpoint".to_string(), "https://dav.example.com".to_string());
         options.insert("username".to_string(), "kim".to_string());
-        let dav = Account { id: "w1".into(), provider: Provider::WebDav, nickname: String::new(), email: String::new(), options };
+        let dav = Account { id: "w1".into(), provider: Provider::WebDav, nickname: String::new(), email: String::new(), options, builtin: false };
         secrets.set("w1", "password", "app-pass").unwrap();
         let kv = config(&dav, &secrets, &[]).unwrap();
         assert!(kv.contains(&("password".into(), "app-pass".into())));
         assert!(kv.contains(&("username".into(), "kim".into())));
 
-        let g = Account { id: "g1".into(), provider: Provider::GoogleDrive, nickname: String::new(), email: String::new(), options: BTreeMap::new() };
+        let g = Account { id: "g1".into(), provider: Provider::GoogleDrive, nickname: String::new(), email: String::new(), options: BTreeMap::new(), builtin: false };
         assert!(config(&g, &secrets, &[]).is_err(), "no saved client");
         let clients = vec![SavedClient { provider: Provider::GoogleDrive, client_id: "cid".into() }];
         assert!(config(&g, &secrets, &clients).is_err(), "no refresh token");
@@ -805,5 +849,88 @@ mod tests {
         assert_eq!(Provider::Sftp.available(), cfg!(unix));
         assert!(Provider::OFFERED[0] == Provider::GoogleDrive);
         assert!(Provider::OFFERED.iter().all(|p| *p != Provider::Memory));
+    }
+
+    /// The built-in client is used only when the build had both values; an empty
+    /// or missing one leaves the person's own client as the only way in.
+    #[test]
+    fn the_built_in_google_client_needs_both_values() {
+        assert_eq!(builtin_pair(Some("id"), Some("secret")), Some(("id", "secret")));
+        assert_eq!(builtin_pair(Some(" id "), Some(" secret ")), Some(("id", "secret")));
+        assert_eq!(builtin_pair(Some("id"), None), None);
+        assert_eq!(builtin_pair(None, Some("secret")), None);
+        assert_eq!(builtin_pair(Some(""), Some("secret")), None);
+        assert_eq!(builtin_pair(Some("id"), Some("  ")), None);
+    }
+
+    /// A drive refreshes through the client it signed in with: the built-in one
+    /// never comes from the keychain or the saved clients, and a build without
+    /// it asks for a new sign-in rather than trying the wrong client.
+    #[test]
+    fn a_drive_refreshes_through_the_client_it_signed_in_with() {
+        let secrets = MemorySecrets::default();
+        secrets.set(&client_key(Provider::GoogleDrive), "client_secret", "own-secret").unwrap();
+        let clients = vec![SavedClient { provider: Provider::GoogleDrive, client_id: "own-id".into() }];
+        let mut g = Account { id: "g1".into(), provider: Provider::GoogleDrive, nickname: String::new(), email: String::new(), options: BTreeMap::new(), builtin: false };
+        let own = oauth_client_with(&g, &secrets, &clients, Some(("lyre-id", "lyre-secret"))).unwrap();
+        assert_eq!(own, ("own-id".to_string(), Some("own-secret".to_string())));
+        g.builtin = true;
+        let lyre = oauth_client_with(&g, &secrets, &clients, Some(("lyre-id", "lyre-secret"))).unwrap();
+        assert_eq!(lyre, ("lyre-id".to_string(), Some("lyre-secret".to_string())));
+        let missing = oauth_client_with(&g, &secrets, &clients, None).unwrap_err();
+        assert_eq!(missing, NO_BUILTIN);
+        assert!(needs_sign_in(&missing));
+    }
+
+    /// Only a drive on the built-in client says so in the settings file, and
+    /// settings written before the field existed read as the person's own client.
+    #[test]
+    fn the_client_choice_is_kept_in_settings_without_any_secret() {
+        let mut g = Account { id: "g1".into(), provider: Provider::GoogleDrive, nickname: String::new(), email: String::new(), options: BTreeMap::new(), builtin: false };
+        assert!(!serde_json::to_string(&g).unwrap().contains("builtin"));
+        g.builtin = true;
+        let text = serde_json::to_string(&g).unwrap();
+        assert!(text.contains("\"builtin\":true"), "{text}");
+        let old: Account = serde_json::from_str(r#"{"id":"g1","provider":"GoogleDrive","nickname":"","email":"","options":{}}"#).unwrap();
+        assert!(!old.builtin);
+    }
+
+    /// The repository is public: Lyre's own Google client is set at build time
+    /// and must never be committed. This fails on a real client id or secret in
+    /// any tracked file. The marks are split so this file does not match itself.
+    #[test]
+    fn no_google_client_credentials_are_committed() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let out = std::process::Command::new("git").args(["ls-files", "-z"]).current_dir(root).output();
+        let Ok(out) = out.map(|o| o.stdout) else { return };
+        let mut checked = 0;
+        for name in out.split(|b| *b == 0).filter(|n| !n.is_empty()) {
+            let path = root.join(String::from_utf8_lossy(name).as_ref());
+            let Ok(bytes) = std::fs::read(&path) else { continue };
+            checked += 1;
+            assert!(!holds_google_credentials(&String::from_utf8_lossy(&bytes)), "{} holds a Google client id or secret", path.display());
+        }
+        assert!(checked > 0 || out.is_empty());
+        // The check itself finds what it is for, and not the placeholders.
+        let id = ["123456789012-", "abcdefghijklmnopqrstuvwxyz012345", ".apps.", "googleusercontent.com"].concat();
+        assert!(holds_google_credentials(&format!("id = \"{id}\"")));
+        assert!(holds_google_credentials(&["GOC", "SPX-abc"].concat()));
+        assert!(!holds_google_credentials(&["123-abc", ".apps.", "googleusercontent.com"].concat()));
+        assert!(!holds_google_credentials(&["...", ".apps.", "googleusercontent.com"].concat()));
+    }
+
+    fn holds_google_credentials(text: &str) -> bool {
+        let secret_mark = ["GOC", "SPX-"].concat();
+        let id_mark = [".apps.", "googleusercontent.com"].concat();
+        text.contains(&secret_mark)
+            || text.match_indices(&id_mark).any(|(at, _)| {
+                // A real id is the project number, a dash and a long hash.
+                let mut before: Vec<char> = text[..at].chars().rev().take_while(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
+                before.reverse();
+                let before: String = before.into_iter().collect();
+                before.split_once('-').is_some_and(|(number, hash)| {
+                    number.len() >= 6 && number.chars().all(|c| c.is_ascii_digit()) && hash.len() >= 20
+                })
+            })
     }
 }

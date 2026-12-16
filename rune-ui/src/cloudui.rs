@@ -872,7 +872,7 @@ fn drive_card(s: &App, p: Paint, i: usize, account: &Account) -> El {
             .gap(8.0)
             .items_center()
             .child(text(e.as_str()).font(CAPTION).color(error_ink(s)).grow(1.0).min_w(0.0).max_lines(2))
-            .child(if e == cloud::SIGNED_OUT {
+            .child(if cloud::needs_sign_in(e) {
                 quiet_button(p, "Sign in again").key(format!("signin-{}", account.id)).on_press({
                     let id = account.id.clone();
                     move |s: &mut App| sign_in_again(s, &id)
@@ -1237,6 +1237,8 @@ pub(crate) struct AddFlow {
     client: Option<SavedClient>,
     /// The drive being signed in again, which keeps its id, nickname and pins.
     reauth: Option<String>,
+    /// Signing in through the Google client built into this copy of Lyre.
+    builtin: bool,
 }
 
 impl AddFlow {
@@ -1254,6 +1256,7 @@ impl AddFlow {
             added: None,
             client: None,
             reauth: None,
+            builtin: false,
         }
     }
 }
@@ -1282,13 +1285,14 @@ fn pick(s: &mut App, provider: Provider) {
     let Some(flow) = &mut s.cloud.add else { return };
     flow.provider = provider;
     flow.error = None;
+    flow.builtin = provider == Provider::GoogleDrive && cloud::builtin_google().is_some();
     flow.fields = provider.fields().iter().map(|_| TextEdit::new("")).collect();
     if let Some(first) = flow.fields.first_mut() {
         first.focused = true;
     }
     flow.step = if !provider.uses_oauth() {
         AddStep::Form
-    } else if saved {
+    } else if saved || flow.builtin {
         AddStep::SignIn
     } else {
         flow.client_id.focused = true;
@@ -1321,9 +1325,12 @@ fn field_mut(s: &mut App, which: Field) -> &mut TextEdit {
 pub(crate) fn sign_in_again(s: &mut App, id: &str) {
     let Some(account) = s.cloud.account(id).cloned() else { return };
     s.menu = None;
-    let saved = s.cloud.clients.iter().any(|c| c.provider == account.provider);
     let mut flow = AddFlow::new();
     flow.provider = account.provider;
+    // A drive goes back to the client it was signed in with; one whose
+    // built-in client this build lacks goes through the person's own.
+    flow.builtin = account.builtin && cloud::builtin_google().is_some();
+    let saved = flow.builtin || (!account.builtin && s.cloud.clients.iter().any(|c| c.provider == account.provider));
     flow.reauth = Some(account.id);
     flow.step = if saved {
         AddStep::SignIn
@@ -1341,9 +1348,14 @@ pub(crate) fn sign_in_again(s: &mut App, id: &str) {
 fn start_sign_in(s: &mut App, use_saved: bool) {
     let Some(flow) = &s.cloud.add else { return };
     let provider = flow.provider;
-    let (client_id, typed_secret) = if use_saved {
+    let (client_id, typed_secret) = if flow.builtin {
+        match cloud::builtin_google() {
+            Some((id, secret)) => (id.to_string(), ClientSecret::Builtin(secret)),
+            None => return,
+        }
+    } else if use_saved {
         match s.cloud.clients.iter().find(|c| c.provider == provider) {
-            Some(c) => (c.client_id.clone(), None),
+            Some(c) => (c.client_id.clone(), ClientSecret::Saved),
             None => return,
         }
     } else {
@@ -1355,8 +1367,9 @@ fn start_sign_in(s: &mut App, use_saved: bool) {
             }
             return;
         }
-        (id, Some(secret))
+        (id, ClientSecret::Typed(secret))
     };
+    let builtin = flow.builtin;
     let reauth = flow.reauth.as_ref().and_then(|id| s.cloud.account(id)).map(|a| (a.id.clone(), a.email.clone()));
     let secrets = s.cloud.secrets.clone();
     let cancel = Arc::new(AtomicBool::new(false));
@@ -1366,7 +1379,8 @@ fn start_sign_in(s: &mut App, use_saved: bool) {
         flow.step = AddStep::Connecting;
         flow.error = None;
         flow.cancel = Some(cancel.clone());
-        flow.client = Some(SavedClient { provider, client_id: client_id.clone() });
+        // The built-in client is never saved: it is part of this build.
+        flow.client = (!builtin).then(|| SavedClient { provider, client_id: client_id.clone() });
     }
     std::thread::spawn(move || {
         let result = sign_in_worker(provider, &client_id, typed_secret, secrets.as_ref(), cancel, reauth);
@@ -1374,19 +1388,31 @@ fn start_sign_in(s: &mut App, use_saved: bool) {
     });
 }
 
+/// Where the client secret for a sign-in comes from.
+enum ClientSecret {
+    /// The keychain, for a client saved by an earlier sign-in.
+    Saved,
+    /// Typed in the guide; it replaces the saved one.
+    Typed(String),
+    /// Built into this copy of Lyre. It never goes to the keychain.
+    Builtin(&'static str),
+}
+
 fn sign_in_worker(
     provider: Provider,
     client_id: &str,
-    typed_secret: Option<String>,
+    typed_secret: ClientSecret,
     secrets: &dyn cloud::Secrets,
     cancel: Arc<AtomicBool>,
     reauth: Option<(String, String)>,
 ) -> Result<cloud::Added, String> {
     let client_key = cloud::client_key(provider);
+    let builtin = matches!(typed_secret, ClientSecret::Builtin(_));
     let secret = match typed_secret {
+        ClientSecret::Builtin(secret) => Some(secret.to_string()),
         // A typed secret replaces the saved one; an empty one means the
         // client has none, as Microsoft's public clients do.
-        Some(secret) => {
+        ClientSecret::Typed(secret) => {
             if secret.is_empty() {
                 secrets.delete(&client_key, "client_secret");
             } else {
@@ -1394,7 +1420,7 @@ fn sign_in_worker(
             }
             (!secret.is_empty()).then_some(secret)
         }
-        None => secrets.get(&client_key, "client_secret"),
+        ClientSecret::Saved => secrets.get(&client_key, "client_secret"),
     };
     let signed = cloud::oauth::sign_in(provider, client_id, secret.as_deref(), cancel)?;
     let email = signed.info.email.clone().unwrap_or_default();
@@ -1411,6 +1437,7 @@ fn sign_in_worker(
         nickname: String::new(),
         email: signed.info.email.clone().unwrap_or_default(),
         options: Default::default(),
+        builtin,
     };
     secrets.set(&account.id, "refresh_token", &signed.refresh_token)?;
     Ok(cloud::Added { account, info: signed.info })
@@ -1427,6 +1454,7 @@ fn start_connect(s: &mut App) {
         nickname: String::new(),
         email: String::new(),
         options: Default::default(),
+        builtin: false,
     };
     let mut secret_values = Vec::new();
     for (field, edit) in provider.fields().iter().zip(&flow.fields) {
@@ -1491,10 +1519,18 @@ fn added(s: &mut App, result: Result<cloud::Added, String>) {
         let id = added.account.id.clone();
         cloud::forget_operator(&id);
         s.cloud.status.insert(id.clone(), Status::Ready(added.info.clone()));
-        if let Some(account) = s.cloud.accounts.iter_mut().find(|a| a.id == id)
-            && account.email.is_empty()
+        if let Some(account) = s.cloud.accounts.iter_mut().find(|a| a.id == id) {
+            // The client it signed in through is the one it refreshes with now.
+            account.builtin = added.account.builtin;
+            if account.email.is_empty() {
+                account.email = added.account.email.clone();
+            }
+        }
+        if s.cloud.add.as_ref().is_some_and(|f| f.reauth.as_deref() == Some(id.as_str()))
+            && let Some(client) = s.cloud.add.take().and_then(|f| f.client)
         {
-            account.email = added.account.email.clone();
+            s.cloud.clients.retain(|c| c.provider != client.provider);
+            s.cloud.clients.push(client);
         }
         if s.cloud.add.as_ref().is_some_and(|f| f.reauth.as_deref() == Some(id.as_str())) {
             s.cloud.add = None;
@@ -1532,7 +1568,7 @@ fn added(s: &mut App, result: Result<cloud::Added, String>) {
             flow.step = AddStep::Name;
         }
         Err(e) => {
-            flow.error = Some(explain_sign_in(flow.provider, e));
+            flow.error = Some(explain_sign_in(flow.provider, flow.builtin, e));
             flow.step = flow.back;
         }
     }
@@ -1821,15 +1857,18 @@ pub(crate) struct GuideStep {
 const GOOGLE_AUDIENCE: &str = "https://console.cloud.google.com/auth/audience";
 
 /// What a refused sign-in means for this service, in place of the bare answer.
-fn explain_sign_in(provider: Provider, error: String) -> String {
+fn explain_sign_in(provider: Provider, builtin: bool, error: String) -> String {
     if provider == Provider::GoogleDrive && error == cloud::oauth::ACCESS_DENIED {
-        GOOGLE_DENIED.to_string()
+        if builtin { BUILTIN_DENIED } else { GOOGLE_DENIED }.to_string()
     } else {
         error
     }
 }
 
 const GOOGLE_DENIED: &str = "Google did not let this account in. Add it under Test users on the Audience page (step 4), then sign in again.";
+
+/// Lyre's own client refused: it is in Testing, or Google stopped it.
+const BUILTIN_DENIED: &str = "Google did not let this account in through Lyre's own sign-in. Press Use my own client ID to sign in through a Google app of your own.";
 
 /// The page that fixes an error, when there is one.
 fn error_link(error: &str) -> Option<&'static str> {
@@ -1990,8 +2029,13 @@ fn sign_in_step(p: Paint, flow: &AddFlow) -> El {
         .gap(14.0)
         .child(
             text(format!(
-                "Your browser opens on {}'s sign-in page. Choose the account to add and allow access; Lyre picks the answer up by itself.",
-                short_name(flow.provider)
+                "Your browser opens on {}'s sign-in page. Choose the account to add and allow access; Lyre picks the answer up by itself.{}",
+                short_name(flow.provider),
+                if flow.builtin {
+                    " If Google warns that it has not verified the app, press Advanced, then Go to Lyre."
+                } else {
+                    ""
+                }
             ))
             .font(UI_TEXT)
             .color(p.secondary)
@@ -2004,12 +2048,13 @@ fn sign_in_step(p: Paint, flow: &AddFlow) -> El {
                 .gap(8.0)
                 .items_center()
                 .child(
-                    text("Use a different app registration")
+                    text(if flow.builtin { "Use my own client ID" } else { "Use a different app registration" })
                         .font(CAPTION)
                         .color(p.accent)
                         .key("sign-in-new-client")
                         .on_press(|s: &mut App| {
                             if let Some(flow) = &mut s.cloud.add {
+                                flow.builtin = false;
                                 flow.step = AddStep::Guide;
                                 flow.client_id.focused = true;
                             }
@@ -2092,7 +2137,7 @@ fn connecting_step(p: Paint, flow: &AddFlow) -> El {
         .child(shimmer(p, "connecting", 1.0))
         // Google answers an unpublished app with a page of its own and never
         // comes back here, so the way out is said before it is needed.
-        .children((flow.provider == Provider::GoogleDrive).then(|| {
+        .children((flow.provider == Provider::GoogleDrive && !flow.builtin).then(|| {
             row()
                 .w_full()
                 .gap(10.0)
@@ -2240,7 +2285,7 @@ pub(crate) fn remote_content(s: &App, p: Paint) -> El {
             .child(cloud_mark(56.0))
             .child(text("This folder could not be read").font(TILE_TEXT).color(p.text))
             .child(text(e.as_str()).font(UI_TEXT).color(p.secondary).w(440.0).wrap().align(Align::Center))
-            .child(match current(s).filter(|_| e == cloud::SIGNED_OUT) {
+            .child(match current(s).filter(|_| cloud::needs_sign_in(e)) {
                 Some(loc) => accent_button(p, "Sign in again", None)
                     .key("remote-signin")
                     .on_press(move |s: &mut App| sign_in_again(s, &loc.account)),
@@ -2348,6 +2393,7 @@ pub(crate) fn scene(s: &mut App, which: &str) {
         nickname: nickname.into(),
         email: email.into(),
         options: Default::default(),
+        builtin: false,
     };
     match which {
         "empty" => enter_page(s),
@@ -2453,6 +2499,7 @@ mod tests {
             nickname: "Work".into(),
             email: String::new(),
             options: Default::default(),
+            builtin: false,
         });
         let op = cloud::memory_drive(&id);
         op.create_dir("Photos/").unwrap();
@@ -2591,6 +2638,14 @@ mod tests {
         let mut s = init_for_tests();
         open_add(&mut s);
         pick(&mut s, Provider::GoogleDrive);
+        if cloud::builtin_google().is_some() {
+            // A build with Lyre's own client signs in at once; its own-ID link
+            // is the way to the guide.
+            let flow = s.cloud.add.as_ref().unwrap();
+            assert_eq!(flow.step, AddStep::SignIn);
+            assert!(flow.builtin);
+            return;
+        }
         assert_eq!(s.cloud.add.as_ref().unwrap().step, AddStep::Guide);
         s.cloud.clients.push(SavedClient { provider: Provider::GoogleDrive, client_id: "x".into() });
         open_add(&mut s);
@@ -2605,13 +2660,13 @@ mod tests {
     #[test]
     fn a_refused_google_sign_in_points_at_the_test_users_step() {
         let denied = cloud::oauth::ACCESS_DENIED.to_string();
-        let said = explain_sign_in(Provider::GoogleDrive, denied.clone());
+        let said = explain_sign_in(Provider::GoogleDrive, false, denied.clone());
         assert!(said.contains("Test users"), "{said}");
         assert_eq!(error_link(&said), Some(GOOGLE_AUDIENCE));
         // Other services, and other failures, keep their own words and no link.
-        assert_eq!(explain_sign_in(Provider::Dropbox, denied.clone()), denied);
+        assert_eq!(explain_sign_in(Provider::Dropbox, false, denied.clone()), denied);
         assert_eq!(error_link(&denied), None);
-        assert_eq!(explain_sign_in(Provider::GoogleDrive, "Stopped".into()), "Stopped");
+        assert_eq!(explain_sign_in(Provider::GoogleDrive, false, "Stopped".into()), "Stopped");
         // The guide has a step of its own for it, with the same page.
         let publish = guide(Provider::GoogleDrive).iter().find(|g| g.title == "Add yourself as a test user").unwrap();
         assert_eq!(publish.link, Some(GOOGLE_AUDIENCE));

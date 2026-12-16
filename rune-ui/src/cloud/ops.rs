@@ -543,6 +543,7 @@ mod tests {
             nickname: nick.into(),
             email: String::new(),
             options: BTreeMap::new(),
+            builtin: false,
         }
     }
 

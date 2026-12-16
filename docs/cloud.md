@@ -40,10 +40,16 @@ nickname is what the rail, tabs and breadcrumbs show.
 
 ## Google Drive setup
 
-Google lets a desktop app reach Drive only through an OAuth client its user
-registers. It is free and takes about five minutes, and it is done once: every
-later Google account only needs **Sign in**. The add dialog walks through the
-same steps with an **Open** button for each page.
+A release built with Lyre's own Google client (see
+[the maintainers' section](#lyres-own-google-client)) needs no setup: **Add a
+cloud drive**, **Google Drive**, **Sign in with Google**. The steps below are
+the fallback, behind **Use my own client ID**, and the only way in for a build
+without the built-in client.
+
+Google lets a desktop app reach Drive only through an OAuth client. Your own is
+free, takes about five minutes, and is done once: every later Google account
+only needs **Sign in**. The add dialog walks through the same steps with an
+**Open** button for each page.
 
 1. **Create a project.** Open
    [console.cloud.google.com/projectcreate](https://console.cloud.google.com/projectcreate).
@@ -96,6 +102,46 @@ plenty for one person's own registration.
 
 Google's own Docs, Sheets and Slides have no file to download; opening one sends
 the browser to Drive's search for its name.
+
+## Lyre's own Google client
+
+For maintainers. Lyre can carry a Google OAuth client of its own, so people only
+press **Sign in with Google**. It is read at compile time from two environment
+variables and is never committed: the repository is public.
+
+1. In a Google Cloud project of the Lyre maintainers, follow steps 1 to 3 and 5
+   above (project, Drive API, Google Auth Platform, a **Desktop app** client).
+2. For anyone beyond 100 test users the app has to be **In production**, and
+   **Publish app** needs an app home page, a privacy policy and terms of service
+   on a domain the maintainers own, added under **Branding** and **Authorized
+   domains**. Until Google verifies the app, people see *Google hasn't verified
+   this app* and the app is limited to 100 users. The Drive scope is restricted,
+   so verification includes a yearly third-party security assessment.
+3. Locally, set the values in the shell or in `.env.local` at the repository
+   root (Bun loads it for `bun dev`; git ignores it):
+
+   ```
+   LYRE_GOOGLE_CLIENT_ID=<client id>
+   LYRE_GOOGLE_CLIENT_SECRET=<client secret>
+   ```
+
+4. For releases, add both as repository secrets with the same names (GitHub,
+   Settings, Secrets and variables, Actions). `release.yml` passes them to the
+   build on every platform. A build without them still succeeds and falls back
+   to **Use my own client ID**.
+
+What this protects, and what it cannot:
+
+- The values never reach the repository, settings, logs or snapshots. A test
+  (`no_google_client_credentials_are_committed`) fails if a real client id or
+  secret shows up in any tracked file.
+- Each drive remembers whether it signed in through the built-in client, and
+  refreshes through the same one. Tokens stay in the system keychain.
+- A desktop client's secret is not secret from anyone holding a release:
+  Google treats installed-app secrets as public, since they can be read out of
+  any binary. PKCE and the loopback redirect are what protect a sign-in. Someone
+  who extracts it can only start sign-ins under Lyre's name, which each person
+  still has to approve.
 
 ## OneDrive setup
 

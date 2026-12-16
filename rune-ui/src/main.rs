@@ -1830,7 +1830,7 @@ fn import_legacy_library() {
 fn load_prefs_from(s: &mut App, id: &str) {
     let prefs = rune::prefs::Prefs::open(id);
     (s.cloud.accounts, s.cloud.clients) = cloud::load_accounts(&prefs);
-    s.cloud.library_modes = prefs.get("seafile_library_modes").unwrap_or_default();
+    s.cloud.syncs = prefs.get("cloud_syncs").unwrap_or_default();
     let mut stored_dark = None;
     if let Some((sort, sort_desc, preview, mode, compact, filter, group, nav, hidden, dark)) =
         prefs.get::<(u8, bool, bool, u8, bool, u8, bool, bool, bool, bool)>("settings")
@@ -2051,7 +2051,7 @@ fn store_prefs(s: &App, put: &mut dyn FnMut(&str, serde_json::Value)) {
     for (key, value) in cloud::accounts_prefs(&s.cloud.accounts, &s.cloud.clients) {
         put(key, value);
     }
-    put("seafile_library_modes", json(&s.cloud.library_modes));
+    put("cloud_syncs", json(&s.cloud.syncs));
 }
 
 /// A cheap fingerprint of everything persisted, so poll saves only on change.
@@ -2095,7 +2095,7 @@ fn prefs_signature(s: &App) -> String {
         custom.fx_frosted,
         custom.fx_shadows,
         custom.fx_borders,
-    ) + &format!("|{:?}|{:?}|{:?}", s.cloud.accounts, s.cloud.clients, s.cloud.library_modes)
+    ) + &format!("|{:?}|{:?}|{:?}", s.cloud.accounts, s.cloud.clients, s.cloud.syncs)
 }
 
 fn is_favorite(s: &App, path: &str) -> bool {
@@ -4476,6 +4476,30 @@ fn icon_key(e: &Entry) -> String {
 /// the extraction on the icon worker and draws the glyph meanwhile; `poll`
 /// drains the answer and the rebuilt row swaps the glyph for the real icon.
 fn entry_icon(s: &App, e: &Entry, p: Paint, size: f32) -> El {
+    let icon = entry_icon_plain(s, e, p, size);
+    match cloudui::badge_of(s, Path::new(&e.path)) {
+        Some(badge) if !s.cloud.syncs.is_empty() => sync_badge(icon, badge, p, size),
+        _ => icon,
+    }
+}
+
+/// A small mark on the corner of a synced file's icon: in step, waiting, or a conflict copy.
+fn sync_badge(icon: El, badge: cloudui::Badge, p: Paint, size: f32) -> El {
+    let d = (size * 0.45).clamp(9.0, 16.0);
+    let (fill, mark) = match badge {
+        cloudui::Badge::Synced => (c("#3fbf6f"), Some(Ico::Check)),
+        cloudui::Badge::Waiting => (c("#3b9bdd"), Some(Ico::Refresh)),
+        cloudui::Badge::Conflict => (c("#e8912d"), None),
+    };
+    let mut dot = el().absolute(-1.0, size - d + 1.0).size(d, d).radius(d / 2.0).fill(fill).border(1.0, p.content).center();
+    dot = match mark {
+        Some(m) => dot.child(ico(p, m, d * 0.7, Color::WHITE)),
+        None => dot.child(text("!").font(CAPTION).color(Color::WHITE)),
+    };
+    el().size(size, size).child(icon).child(dot)
+}
+
+fn entry_icon_plain(s: &App, e: &Entry, p: Paint, size: f32) -> El {
     if cloud::is_cloud(&e.path) {
         return file_glyph(e, p, size);
     }
@@ -6489,10 +6513,10 @@ fn menu_overlay(s: &App, p: Paint) -> El {
                         );
                         h += MENU_ROW_H;
                     }
-                    if cloudui::is_library(s, &path) {
+                    if cloudui::can_sync(s, &path) {
                         rows.push(menu_sep(p));
                         h += 9.0;
-                        cloudui::library_menu(s, p, &path, &mut rows, &mut h);
+                        cloudui::sync_menu(s, p, &path, &mut rows, &mut h);
                     }
                     rows.push(menu_sep(p));
                     h += 9.0;
@@ -9124,6 +9148,11 @@ fn nav_rail(s: &App, p: Paint) -> El {
         for account in &s.cloud.accounts {
             let uri = cloud::Loc::root(&account.id).to_uri();
             rail = rail.child(rail_leaf(p, &account.title(), Some(&uri), None));
+            // The drive's synced folders follow it, as the real folders here.
+            for root in s.cloud.syncs.iter().filter(|r| r.loc().is_some_and(|l| l.account == account.id)) {
+                let name = format!("{} on this PC", cloudui::display_name(s, &root.remote));
+                rail = rail.child(rail_leaf(p, &name, Some(&root.local.to_string_lossy()), None));
+            }
         }
     }
     // The bin is a permanent place, like Quick Access: it has no folder on disk

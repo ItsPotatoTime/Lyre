@@ -1494,6 +1494,11 @@ pub fn rename(path: &Path, new_name: &str) -> Result<PathBuf, String> {
 // Trash: the Recycle Bin on Windows, freedesktop trash on Linux/macOS.
 // ---------------------------------------------------------------------------
 
+/// Move one item to the Recycle Bin (the trash elsewhere).
+pub fn trash_path(path: &Path) -> Result<(), String> {
+    trash_one(path).map(|_| ())
+}
+
 #[cfg(windows)]
 fn trash_one(path: &Path) -> Result<Trashed, String> {
     let when = std::time::SystemTime::now();

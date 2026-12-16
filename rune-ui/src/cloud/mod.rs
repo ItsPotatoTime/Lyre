@@ -8,6 +8,8 @@ pub mod oauth;
 pub mod cache;
 pub mod ops;
 pub mod seafile;
+pub mod sync;
+pub mod syncer;
 #[cfg(test)]
 pub mod davtest;
 #[cfg(test)]
@@ -724,6 +726,8 @@ pub enum CloudMsg {
     Added { result: Result<Added, String> },
     /// A cloud job's progress and outcome.
     Op(ops::OpMsg),
+    /// Where a synced folder stands.
+    Sync { id: String, status: syncer::RootStatus },
     /// A locked library was unlocked, or why not.
     Unlocked { loc: Loc, result: Result<(), String> },
     /// Whether a saved drive path is a folder, for the rail and favorites.

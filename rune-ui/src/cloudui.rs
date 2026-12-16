@@ -7,6 +7,8 @@
 
 use super::*;
 use crate::cloud::{self, Account, CloudMsg, Loc, Provider, SavedClient, Status, ops};
+use crate::cloud::sync::Held;
+use crate::cloud::syncer::{Phase, SyncRoot, Syncer};
 use rune::LoopSpec;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -54,8 +56,16 @@ pub(crate) struct CloudState {
     pub(crate) unlock: TextEdit,
     pub(crate) unlock_remember: bool,
     pub(crate) unlocking: bool,
-    /// Each Seafile library's sync mode, by its address; absent is Cloud only.
-    pub(crate) library_modes: std::collections::BTreeMap<String, String>,
+    /// Drive folders kept in step with folders here, and where each stands.
+    pub(crate) syncs: Vec<SyncRoot>,
+    pub(crate) sync_status: HashMap<String, cloud::syncer::RootStatus>,
+    pub(crate) syncer: Option<Syncer>,
+    pub(crate) sync_dialog: Option<SyncDialog>,
+    /// Where sync state is kept, how deleted files leave, and (in tests) how
+    /// often the worker looks.
+    pub(crate) sync_dir: PathBuf,
+    pub(crate) sync_trash: cloud::syncer::TrashFn,
+    pub(crate) sync_timing: Option<cloud::syncer::Timing>,
     /// The drive waiting for a Clear cached files confirmation.
     pub(crate) clear_cache: Option<String>,
     /// Where opened files are kept (see `cloud::cache`).
@@ -99,7 +109,13 @@ impl CloudState {
             unlock: TextEdit::new(""),
             unlock_remember: true,
             unlocking: false,
-            library_modes: Default::default(),
+            syncs: Vec::new(),
+            sync_status: HashMap::new(),
+            syncer: None,
+            sync_dialog: None,
+            sync_dir: cloud::sync::state_root(),
+            sync_trash: Arc::new(|p: &Path| crate::fileops::trash_path(p)),
+            sync_timing: None,
             cache_root: ops::cache_root(),
             cache_sizes: RefCell::new(HashMap::new()),
             scratch: TextEdit::new(""),
@@ -387,6 +403,10 @@ pub(crate) fn drain(s: &mut App, tx: &mut Tx) -> bool {
 
 /// The messages waiting, folded in.
 fn absorb(s: &mut App) -> bool {
+    // The sync worker starts with the window, once it can wake it.
+    if s.cloud.syncer.is_none() && !s.cloud.syncs.is_empty() {
+        push_syncs(s);
+    }
     let mut changed = false;
     while let Ok(msg) = s.cloud.rx.try_recv() {
         changed = true;
@@ -433,6 +453,15 @@ fn absorb(s: &mut App) -> bool {
                         t.last_speed_bytes = t.done_bytes;
                     }
                 }
+            }
+            CloudMsg::Sync { id, status } => {
+                let was_held = matches!(s.cloud.sync_status.get(&id).map(|st| &st.phase), Some(Phase::Held(..)));
+                if let Phase::Held(here, there) = status.phase
+                    && !was_held
+                {
+                    s.notice = format!("A sync stopped before deleting {} files. Right-click the synced folder to decide.", here + there);
+                }
+                s.cloud.sync_status.insert(id, status);
             }
             CloudMsg::Unlocked { loc, result } => {
                 s.cloud.unlocking = false;
@@ -865,6 +894,8 @@ fn disconnect(s: &mut App, id: &str) {
     s.favorites.retain(|p| !p.starts_with(&prefix));
     s.cloud.opened.retain(|o| o.loc.account != id);
     s.cloud.selected = None;
+    // Its synced folders stop; their files stay on this computer.
+    drop_syncs_of(s, id);
     // Its kept copies go too: nothing can put them back on a drive that is gone.
     cloud::cache::clear(&s.cloud.cache_root, id, false);
     s.cloud.cache_sizes.borrow_mut().remove(id);
@@ -1068,7 +1099,17 @@ fn drive_card(s: &App, p: Paint, i: usize, account: &Account) -> El {
             .gap(6.0)
             .child(shimmer(p, &format!("conn-{}", account.id), 1.0))
             .child(shimmer(p, &format!("conn2-{}", account.id), 0.55)),
-        Status::Ready(info) => quota(p, &account.id, info),
+        // A drive with synced folders shows how they stand in place of its space.
+        Status::Ready(info) => match sync_summary(s, &account.id) {
+            Some((line, problem)) => row()
+                .w_full()
+                .gap(6.0)
+                .items_center()
+                .key(format!("sync-line-{}", account.id))
+                .child(ico(p, Ico::Refresh, 12.0, if problem { error_ink(s) } else { p.accent }))
+                .child(text(line.as_str()).font(CAPTION).color(if problem { error_ink(s) } else { p.secondary }).grow(1.0).min_w(0.0).max_lines(2)),
+            None => quota(p, &account.id, info),
+        },
         Status::Failed(e) => row()
             .w_full()
             .gap(8.0)
@@ -1511,16 +1552,21 @@ enum Field {
     Nickname,
     Form(usize),
     Unlock,
+    SyncFolder,
 }
 
 fn field_mut(s: &mut App, which: Field) -> &mut TextEdit {
-    let CloudState { add, scratch, unlock, .. } = &mut s.cloud;
+    let CloudState { add, scratch, unlock, sync_dialog, .. } = &mut s.cloud;
     match (add.as_mut(), which) {
         (Some(flow), Field::ClientId) => &mut flow.client_id,
         (Some(flow), Field::ClientSecret) => &mut flow.client_secret,
         (Some(flow), Field::Nickname) => &mut flow.nickname,
         (Some(flow), Field::Form(i)) if i < flow.fields.len() => &mut flow.fields[i],
         (_, Field::Unlock) => unlock,
+        (_, Field::SyncFolder) => match sync_dialog {
+            Some(SyncDialog::Enable { path, .. }) => path,
+            _ => scratch,
+        },
         _ => scratch,
     }
 }
@@ -1821,6 +1867,17 @@ pub(crate) fn add_key(s: &mut App, key: &Key) -> bool {
 
 /// Keys while a nickname, a disconnect or a clear-cache confirmation is open.
 pub(crate) fn page_key(s: &mut App, key: &Key) -> Option<bool> {
+    if s.cloud.sync_dialog.is_some() {
+        match key {
+            Key::Escape => s.cloud.sync_dialog = None,
+            Key::Enter => match s.cloud.sync_dialog {
+                Some(SyncDialog::Enable { .. }) => confirm_enable(s),
+                _ => confirm_disable(s, true),
+            },
+            _ => return None,
+        }
+        return Some(true);
+    }
     if s.cloud.clear_cache.is_some() {
         match key {
             Key::Escape => s.cloud.clear_cache = None,
@@ -1877,6 +1934,9 @@ pub(crate) fn page_key(s: &mut App, key: &Key) -> Option<bool> {
 
 /// The add dialog and the disconnect confirmation, over the window.
 pub(crate) fn overlay(s: &App, p: Paint) -> El {
+    if let Some(dialog) = &s.cloud.sync_dialog {
+        return sync_dialog_overlay(s, p, dialog);
+    }
     if let Some(id) = &s.cloud.disconnect {
         return disconnect_overlay(s, p, id);
     }
@@ -2324,6 +2384,7 @@ fn labelled_field(p: Paint, label: &str, edit: &TextEdit, which: Field, secret: 
             Field::ClientId | Field::ClientSecret => start_sign_in(s, false),
             Field::Form(_) => start_connect(s),
             Field::Unlock => start_unlock(s),
+            Field::SyncFolder => confirm_enable(s),
         });
     if secret {
         input = input.secure();
@@ -2638,29 +2699,367 @@ pub(crate) fn is_library(s: &App, path: &str) -> bool {
     })
 }
 
-/// The sync modes a library can have. Only Cloud only works today.
-pub(crate) const CLOUD_ONLY: &str = "cloud";
+// ------------------------------------------------------------ synced folders ----
 
-/// A library's sync mode.
-pub(crate) fn library_mode<'a>(s: &'a App, path: &str) -> &'a str {
-    s.cloud.library_modes.get(path).map_or(CLOUD_ONLY, String::as_str)
+/// A sync dialog: choosing the folder for a drive folder, or stopping a sync.
+pub(crate) enum SyncDialog {
+    Enable { loc: Loc, path: Box<TextEdit>, error: Option<String>, merge: bool },
+    Disable { id: String },
 }
 
-/// "Sync mode" for a library's right-click menu: Cloud only, and the folder
-/// sync to come.
-pub(crate) fn library_menu(s: &App, p: Paint, path: &str, rows: &mut Vec<El>, h: &mut f32) {
+/// The synced folder whose drive folder this is.
+pub(crate) fn sync_of<'a>(s: &'a App, path: &str) -> Option<&'a SyncRoot> {
+    s.cloud.syncs.iter().find(|r| r.remote == path)
+}
+
+/// The synced folder a drive or local path is inside, and the path within it.
+fn sync_holding<'a>(s: &'a App, path: &Path) -> Option<(&'a SyncRoot, String)> {
+    let text = path.to_string_lossy();
+    if let Some(loc) = Loc::parse(&text) {
+        return s.cloud.syncs.iter().find_map(|r| {
+            let root = r.loc()?;
+            if root.account != loc.account {
+                return None;
+            }
+            if root.path.is_empty() {
+                return Some((r, loc.path.clone()));
+            }
+            let rest = loc.path.strip_prefix(&root.path)?;
+            rest.strip_prefix('/').map(|rel| (r, rel.to_string()))
+        });
+    }
+    s.cloud.syncs.iter().find_map(|r| {
+        let rel = path.strip_prefix(&r.local).ok()?;
+        let rel = rel.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect::<Vec<_>>().join("/");
+        (!rel.is_empty()).then_some((r, rel))
+    })
+}
+
+/// How a file in a synced folder stands, for the badge on its icon.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Badge {
+    Synced,
+    Waiting,
+    Conflict,
+}
+
+pub(crate) fn badge_of(s: &App, path: &Path) -> Option<Badge> {
+    let (root, rel) = sync_holding(s, path)?;
+    let status = s.cloud.sync_status.get(&root.id)?;
+    let name = rel.rsplit('/').next().unwrap_or("");
+    if name.contains(" (conflict from ") {
+        return Some(Badge::Conflict);
+    }
+    let inside = |set: &std::collections::BTreeSet<String>| set.contains(&rel) || set.iter().any(|w| w.starts_with(&format!("{rel}/")));
+    if inside(&status.waiting) || matches!(status.phase, Phase::Syncing(_) | Phase::Starting) && !status.synced.contains(&rel) {
+        Some(Badge::Waiting)
+    } else if status.synced.contains(&rel) {
+        Some(Badge::Synced)
+    } else {
+        None
+    }
+}
+
+/// Whether a drive path can be synced to a folder: a folder inside a drive
+/// (a Seafile account's root holds only libraries, so not that).
+pub(crate) fn can_sync(s: &App, path: &str) -> bool {
+    let Some(loc) = Loc::parse(path) else { return false };
+    let Some(account) = s.cloud.account(&loc.account) else { return false };
+    if loc.is_root() && cloud::seafile::is_account_drive(account) {
+        return false;
+    }
+    is_library(s, path) || loc.is_root() || s.entries.iter().any(|e| e.is_dir && e.path == path)
+}
+
+/// Start (or keep up to date) the sync worker with the folders to keep in step.
+pub(crate) fn push_syncs(s: &mut App) {
+    if s.cloud.syncs.is_empty() && s.cloud.syncer.is_none() {
+        return;
+    }
+    if s.cloud.syncer.is_none() {
+        let trash = s.cloud.sync_trash.clone();
+        let timing = s.cloud.sync_timing.take().unwrap_or_default();
+        s.cloud.syncer = Some(Syncer::start(sender(s), s.cloud.secrets.clone(), s.cloud.sync_dir.clone(), trash, timing));
+    }
+    if let Some(syncer) = &s.cloud.syncer {
+        syncer.set_roots(s.cloud.syncs.clone(), s.cloud.accounts.clone(), s.cloud.clients.clone());
+    }
+}
+
+/// "Sync mode" in a drive folder's right-click menu: Cloud only, or synced
+/// to a folder here, and what a synced folder offers.
+pub(crate) fn sync_menu(s: &App, p: Paint, path: &str, rows: &mut Vec<El>, h: &mut f32) {
     rows.push(menu_heading(p, "Sync mode"));
     *h += 24.0;
-    let on = library_mode(s, path) == CLOUD_ONLY;
+    let root = sync_of(s, path).cloned();
     let key = path.to_string();
-    rows.push(menu_item(p, "Cloud only", on.then_some(Ico::Check), None, false).on_press(move |s: &mut App| {
-        s.cloud.library_modes.insert(key.clone(), CLOUD_ONLY.into());
-        s.notice = "Files in this library stay on the server and download when opened".into();
-        s.menu = None;
+    rows.push(menu_item(p, "Cloud only", root.is_none().then_some(Ico::Check), None, false).on_press({
+        let root = root.clone();
+        move |s: &mut App| {
+            s.menu = None;
+            if let Some(r) = &root {
+                s.cloud.sync_dialog = Some(SyncDialog::Disable { id: r.id.clone() });
+            }
+        }
     }));
     *h += MENU_ROW_H;
-    rows.push(menu_item(p, "Sync to a folder on this PC (coming soon)", None, None, true));
+    rows.push(menu_item(p, "Sync to a folder on this PC", root.is_some().then_some(Ico::Check), None, false).on_press(move |s: &mut App| {
+        s.menu = None;
+        if sync_of(s, &key).is_none() {
+            open_sync_dialog(s, &key);
+        }
+    }));
     *h += MENU_ROW_H;
+    let Some(root) = root else { return };
+    rows.push(menu_sep(p));
+    *h += 9.0;
+    let id = root.id.clone();
+    if let Some(Phase::Held(here, there)) = s.cloud.sync_status.get(&id).map(|st| &st.phase) {
+        let n = here + there;
+        rows.push(menu_item(p, &format!("Delete the {n} files"), Some(Ico::Delete), None, false).on_press({
+            let id = id.clone();
+            move |s: &mut App| decide(s, &id, Held::Delete)
+        }));
+        rows.push(menu_item(p, &format!("Bring the {n} files back"), Some(Ico::Restore), None, false).on_press({
+            let id = id.clone();
+            move |s: &mut App| decide(s, &id, Held::Restore)
+        }));
+        *h += 2.0 * MENU_ROW_H;
+    }
+    rows.push(menu_item(p, "Sync now", Some(Ico::Refresh), None, root.paused).on_press({
+        let id = id.clone();
+        move |s: &mut App| {
+            s.menu = None;
+            if let Some(syncer) = &s.cloud.syncer {
+                syncer.now(Some(id.clone()));
+            }
+        }
+    }));
+    rows.push(menu_item(p, if root.paused { "Resume sync" } else { "Pause sync" }, None, None, false).on_press({
+        let id = id.clone();
+        move |s: &mut App| toggle_pause(s, &id)
+    }));
+    rows.push(menu_item(p, "Open the folder on this PC", Some(Ico::Open), None, false).on_press({
+        let local = root.local.clone();
+        move |s: &mut App| {
+            s.menu = None;
+            go(s, local.clone());
+        }
+    }));
+    rows.push(menu_item(p, "Show conflicts", None, None, false).on_press({
+        let local = root.local.clone();
+        move |s: &mut App| {
+            s.menu = None;
+            go(s, local.clone());
+            s.search_edit = TextEdit::new(CONFLICT_MARK);
+        }
+    }));
+    *h += 4.0 * MENU_ROW_H;
+}
+
+/// What conflict copies carry in their names, searched by Show conflicts.
+const CONFLICT_MARK: &str = "conflict from";
+
+fn decide(s: &mut App, id: &str, held: Held) {
+    s.menu = None;
+    if let Some(syncer) = &s.cloud.syncer {
+        syncer.decide(id.to_string(), held);
+    }
+    s.notice = match held {
+        Held::Delete => "Deleting those files on the other side".into(),
+        Held::Restore => "Bringing those files back".into(),
+    };
+}
+
+fn toggle_pause(s: &mut App, id: &str) {
+    s.menu = None;
+    if let Some(r) = s.cloud.syncs.iter_mut().find(|r| r.id == id) {
+        r.paused = !r.paused;
+        s.notice = if r.paused { "Sync paused".into() } else { "Sync resumed".into() };
+    }
+    push_syncs(s);
+}
+
+pub(crate) fn open_sync_dialog(s: &mut App, path: &str) {
+    let Some(loc) = Loc::parse(path) else { return };
+    let drive = s.cloud.account(&loc.account).map(Account::title).unwrap_or_default();
+    let folder = cloud::syncer::default_folder(&drive, &loc);
+    s.cloud.sync_dialog = Some(SyncDialog::Enable { loc, path: Box::new(TextEdit::new(folder.to_string_lossy())), error: None, merge: false });
+}
+
+/// Sync the dialog's drive folder to the folder typed, after the checks.
+fn confirm_enable(s: &mut App) {
+    let Some(SyncDialog::Enable { loc, path, merge, .. }) = &s.cloud.sync_dialog else { return };
+    let (loc, local, merge) = (loc.clone(), PathBuf::from(path.text.trim()), *merge);
+    let reserved = [s.cloud.cache_root.clone(), s.cloud.sync_dir.clone()];
+    let mut error = cloud::syncer::check_folder(&local, &s.cloud.syncs, &reserved).err();
+    if error.is_none() && cloud::syncer::overlaps_remote(&loc, &s.cloud.syncs) {
+        error = Some("That drive folder is inside, or holds, a folder that is already synced.".into());
+    }
+    if error.is_none() && local.is_file() {
+        error = Some("That is a file. Choose a folder.".into());
+    }
+    let ask_merge = error.is_none() && !merge && cloud::syncer::has_files(&local);
+    if let Some(SyncDialog::Enable { error: e, merge: m, .. }) = &mut s.cloud.sync_dialog {
+        *e = error.clone();
+        if ask_merge {
+            *m = true;
+            *e = Some("This folder already has files. They will be merged with the drive's: what is only on one side is copied to the other, and where both have a file that differs, both are kept. Choose Sync again to go ahead.".into());
+            return;
+        }
+    }
+    if error.is_some() {
+        return;
+    }
+    if let Err(e) = std::fs::create_dir_all(&local) {
+        if let Some(SyncDialog::Enable { error, .. }) = &mut s.cloud.sync_dialog {
+            *error = Some(format!("The folder could not be made: {e}"));
+        }
+        return;
+    }
+    let id = cloud::new_account_id();
+    s.cloud.syncs.push(SyncRoot { id: id.clone(), remote: loc.to_uri(), local, paused: false });
+    s.cloud.sync_dialog = None;
+    s.notice = format!("Syncing {} to a folder on this PC", display_name(s, &loc.to_uri()));
+    push_syncs(s);
+}
+
+/// Stop syncing. The folder here stays unless the person chose to move it to
+/// the Recycle Bin.
+fn confirm_disable(s: &mut App, keep: bool) {
+    let Some(SyncDialog::Disable { id }) = s.cloud.sync_dialog.take() else { return };
+    let Some(i) = s.cloud.syncs.iter().position(|r| r.id == id) else { return };
+    let root = s.cloud.syncs.remove(i);
+    s.cloud.sync_status.remove(&id);
+    push_syncs(s);
+    cloud::sync::forget(&s.cloud.sync_dir, &id);
+    s.notice = if keep {
+        format!("Stopped syncing. The files stay in {}", root.local.display())
+    } else {
+        match (s.cloud.sync_trash)(&root.local) {
+            Ok(()) => "Stopped syncing and moved the folder on this PC to the Recycle Bin".into(),
+            Err(e) => format!("Stopped syncing, but the folder could not go to the Recycle Bin: {e}"),
+        }
+    };
+}
+
+/// Forget a disconnected drive's synced folders; their files stay.
+pub(crate) fn drop_syncs_of(s: &mut App, account: &str) {
+    let gone: Vec<String> = s.cloud.syncs.iter().filter(|r| r.loc().is_some_and(|l| l.account == account)).map(|r| r.id.clone()).collect();
+    if gone.is_empty() {
+        return;
+    }
+    s.cloud.syncs.retain(|r| !gone.contains(&r.id));
+    for id in &gone {
+        s.cloud.sync_status.remove(id);
+        cloud::sync::forget(&s.cloud.sync_dir, id);
+    }
+    push_syncs(s);
+}
+
+/// A drive's synced folders in a line for its card: "Synced", "Syncing 3 of 10".
+pub(crate) fn sync_summary(s: &App, account: &str) -> Option<(String, bool)> {
+    let roots: Vec<&SyncRoot> = s.cloud.syncs.iter().filter(|r| r.loc().is_some_and(|l| l.account == account)).collect();
+    if roots.is_empty() {
+        return None;
+    }
+    let mut syncing = (0, 0);
+    let mut problem = None;
+    let mut paused = 0;
+    for r in &roots {
+        match s.cloud.sync_status.get(&r.id).map(|st| &st.phase) {
+            Some(Phase::Syncing(p)) => {
+                syncing.0 += p.done;
+                syncing.1 += p.total;
+            }
+            Some(Phase::Paused) => paused += 1,
+            Some(Phase::Error(e)) | Some(Phase::Offline(e)) => problem = Some(e.clone()),
+            Some(Phase::Held(a, b)) => problem = Some(format!("{} deletions wait for you. Right-click the folder to decide.", a + b)),
+            Some(Phase::Locked) => problem = Some("Enter the library's password to sync it.".into()),
+            _ => {}
+        }
+    }
+    let folders = if roots.len() == 1 { "1 synced folder".to_string() } else { format!("{} synced folders", roots.len()) };
+    Some(if let Some(e) = problem {
+        (format!("{folders}: {e}"), true)
+    } else if syncing.1 > 0 {
+        (format!("{folders}: syncing {} of {}", syncing.0.min(syncing.1), syncing.1), false)
+    } else if paused == roots.len() {
+        (format!("{folders}: paused"), false)
+    } else {
+        (format!("{folders}: up to date"), false)
+    })
+}
+
+fn sync_dialog_overlay(s: &App, p: Paint, dialog: &SyncDialog) -> El {
+    let (title, body, buttons): (String, El, El) = match dialog {
+        SyncDialog::Enable { loc, path, error, merge } => {
+            let name = display_name(s, &loc.to_uri());
+            let mut body = col()
+                .w_full()
+                .gap(10.0)
+                .child(
+                    text("Files in it are kept on this PC as well as on the drive, and changes on either side go to the other while Lyre is open. Edits upload whole files. When both sides change a file, both versions are kept.")
+                        .font(UI_TEXT)
+                        .color(p.secondary)
+                        .w_full()
+                        .wrap(),
+                )
+                .child(labelled_field(p, "Folder on this PC", path, Field::SyncFolder, false, ""));
+            if let Some(e) = error {
+                body = body.child(text(e.as_str()).font(CAPTION).color(if *merge { p.secondary } else { error_ink(s) }).w_full().wrap());
+            }
+            let buttons = row()
+                .w_full()
+                .gap(8.0)
+                .child(el().grow(1.0))
+                .child(dialog_button(p, "Cancel", false, false).key("sync-cancel").on_press(|s: &mut App| s.cloud.sync_dialog = None))
+                .child(dialog_button(p, if *merge { "Merge and sync" } else { "Sync" }, true, true).key("sync-confirm").on_press(confirm_enable));
+            (format!("Sync {name} to a folder"), body, buttons)
+        }
+        SyncDialog::Disable { id } => {
+            let root = s.cloud.syncs.iter().find(|r| r.id == *id);
+            let name = root.map(|r| display_name(s, &r.remote)).unwrap_or_default();
+            let local = root.map(|r| r.local.display().to_string()).unwrap_or_default();
+            let body = col().w_full().child(
+                text(format!("{name} goes back to Cloud only: its files stay on the drive and download when opened. The folder on this PC, {local}, can stay as it is or go to the Recycle Bin."))
+                    .font(UI_TEXT)
+                    .color(p.secondary)
+                    .w_full()
+                    .wrap(),
+            );
+            let buttons = row()
+                .w_full()
+                .gap(8.0)
+                .child(dialog_button(p, "Move to Recycle Bin", false, false).key("sync-stop-remove").on_press(|s: &mut App| confirm_disable(s, false)))
+                .child(el().grow(1.0))
+                .child(dialog_button(p, "Cancel", false, false).key("sync-stop-cancel").on_press(|s: &mut App| s.cloud.sync_dialog = None))
+                .child(dialog_button(p, "Keep the files", true, true).key("sync-stop-keep").on_press(|s: &mut App| confirm_disable(s, true)));
+            (format!("Stop syncing {name}?"), body, buttons)
+        }
+    };
+    let panel = style_panel(
+        col()
+            .key("cloud-sync-panel")
+            .w(460.0)
+            .px(20.0)
+            .py(18.0)
+            .gap(14.0)
+            .on_press(|_s: &mut App| {})
+            .transition(Transition::offset(0.0, 8.0).combined(Transition::scale(0.96)).combined(Transition::opacity()))
+            .transition_motion(Curve::tween(MENU_ENTER, DECELERATE), Curve::tween(MENU_EXIT, Easing::EASE_IN))
+            .child(text(title).font(TILE_TEXT).color(p.text))
+            .child(body)
+            .child(buttons),
+        s,
+        p,
+    );
+    el().key("cloud-sync-overlay")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .fill(Color::BLACK.alpha(if s.dark { 0.18 } else { 0.10 }))
+        .on_press(|s: &mut App| s.cloud.sync_dialog = None)
+        .center()
+        .child(panel)
 }
 
 /// A locked library: its password, whether to remember it, and Unlock.
@@ -2890,6 +3289,20 @@ mod tests {
         s.pinned.clear();
         s.favorites.clear();
         s.cloud.secrets = Arc::new(cloud::MemorySecrets::default());
+        // Never the real sync state or Recycle Bin, and quick to look.
+        s.cloud.syncs.clear();
+        let scratch = std::env::temp_dir().join(format!("lyre-sync-test-{}", cloud::new_account_id()));
+        s.cloud.sync_dir = scratch.join("state");
+        let bin = scratch.join("bin");
+        s.cloud.sync_trash = Arc::new(move |p: &Path| {
+            std::fs::create_dir_all(&bin).map_err(|e| e.to_string())?;
+            std::fs::rename(p, bin.join(cloud::new_account_id())).map_err(|e| e.to_string())
+        });
+        s.cloud.sync_timing = Some(cloud::syncer::Timing {
+            local: std::time::Duration::from_millis(50),
+            remote: std::time::Duration::from_millis(300),
+            stable_after: std::time::Duration::ZERO,
+        });
         s
     }
 
@@ -3256,7 +3669,7 @@ mod tests {
         // Each library has a sync mode; today every one is Cloud only.
         let team = at(&id, "Team").to_string_lossy().into_owned();
         assert!(is_library(&s, &team) && !is_library(&s, &a));
-        assert_eq!(library_mode(&s, &team), CLOUD_ONLY);
+        assert!(sync_of(&s, &team).is_none(), "Cloud only until a folder is chosen");
         // A pinned library opens like a pinned folder.
         open_saved(&mut s, &team);
         settle(&mut s, |s| current(s).is_some_and(|l| l.path == "Team") && s.cloud.listing.is_none());
@@ -3267,6 +3680,85 @@ mod tests {
         disconnect(&mut s, &id);
         assert_eq!(s.cloud.secrets.get(&id, cloud::seafile::TOKEN), None);
         assert_eq!(s.cloud.secrets.get(&id, cloud::seafile::PASSWORDS), None);
+    }
+
+    /// A drive folder synced to a folder here: chosen in the dialog, kept in
+    /// step both ways by the worker, paused, survives a restart, and stopped
+    /// with the files kept.
+    #[test]
+    fn a_drive_folder_syncs_to_a_folder_here() {
+        let (mut s, id) = with_drive();
+        let _gone = Gone(s.cloud.sync_dir.parent().unwrap().to_path_buf());
+        let op = cloud::memory_drive(&id);
+        op.write("Photos/cat.jpg", b"meow".to_vec()).unwrap();
+        let photos = at(&id, "Photos").to_string_lossy().into_owned();
+        go_remote(&mut s, Loc::root(&id));
+        settle(&mut s, |s| s.cloud.listing.is_none());
+        assert!(can_sync(&s, &photos));
+        assert!(!can_sync(&s, &at(&id, "notes.txt").to_string_lossy()), "a file is not a folder");
+
+        // The dialog offers a folder under "Lyre Sync"; refuses a system one.
+        open_sync_dialog(&mut s, &photos);
+        let Some(SyncDialog::Enable { path, .. }) = &s.cloud.sync_dialog else { panic!("the dialog opens") };
+        assert!(path.text.contains("Lyre Sync"), "{}", path.text);
+        let system = if cfg!(windows) { std::env::var("SystemRoot").unwrap() } else { "/etc/lyre".into() };
+        if let Some(SyncDialog::Enable { path, .. }) = &mut s.cloud.sync_dialog {
+            **path = TextEdit::new(system);
+        }
+        confirm_enable(&mut s);
+        assert!(matches!(&s.cloud.sync_dialog, Some(SyncDialog::Enable { error: Some(_), .. })));
+        // A folder with files asks once more before merging.
+        let here = s.cloud.sync_dir.parent().unwrap().join("Photos here");
+        std::fs::create_dir_all(&here).unwrap();
+        std::fs::write(here.join("dog.jpg"), b"woof").unwrap();
+        if let Some(SyncDialog::Enable { path, .. }) = &mut s.cloud.sync_dialog {
+            **path = TextEdit::new(here.to_string_lossy());
+        }
+        confirm_enable(&mut s);
+        assert!(matches!(&s.cloud.sync_dialog, Some(SyncDialog::Enable { merge: true, .. })));
+        confirm_enable(&mut s);
+        assert!(s.cloud.sync_dialog.is_none());
+        let root = sync_of(&s, &photos).cloned().expect("synced");
+
+        // Both ways.
+        settle(&mut s, |_| here.join("cat.jpg").is_file() && op.exists("Photos/dog.jpg").unwrap());
+        settle(&mut s, |s| matches!(s.cloud.sync_status.get(&root.id).map(|st| &st.phase), Some(Phase::Synced(_))));
+        assert_eq!(badge_of(&s, &here.join("cat.jpg")), Some(Badge::Synced));
+        assert_eq!(badge_of(&s, Path::new(&at(&id, "Photos/dog.jpg"))), Some(Badge::Synced));
+        assert!(sync_summary(&s, &id).is_some_and(|(l, problem)| l.contains("up to date") && !problem));
+        // An edit here goes up by itself.
+        std::fs::write(here.join("cat.jpg"), b"meow, louder").unwrap();
+        settle(&mut s, |_| op.read("Photos/cat.jpg").is_ok_and(|b| b.to_vec() == b"meow, louder"));
+        // A file deleted on the drive goes to the (test) Recycle Bin here.
+        op.delete("Photos/dog.jpg").unwrap();
+        settle(&mut s, |_| !here.join("dog.jpg").exists());
+
+        // Paused: nothing moves.
+        toggle_pause(&mut s, &root.id);
+        settle(&mut s, |s| matches!(s.cloud.sync_status.get(&root.id).map(|st| &st.phase), Some(Phase::Paused)));
+        op.write("Photos/bird.jpg", b"tweet".to_vec()).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(600));
+        absorb(&mut s);
+        assert!(!here.join("bird.jpg").exists());
+        toggle_pause(&mut s, &root.id);
+        settle(&mut s, |_| here.join("bird.jpg").is_file());
+
+        // A restart keeps the sync and its state.
+        let mut back = restarted(&s);
+        back.cloud.sync_dir = s.cloud.sync_dir.clone();
+        back.cloud.sync_trash = s.cloud.sync_trash.clone();
+        back.cloud.accounts = s.cloud.accounts.clone();
+        assert_eq!(back.cloud.syncs, s.cloud.syncs);
+        drop(s.cloud.syncer.take());
+        std::fs::write(here.join("fish.jpg"), b"blub").unwrap();
+        settle(&mut back, |_| op.exists("Photos/fish.jpg").unwrap());
+
+        // Back to Cloud only: the files here stay.
+        back.cloud.sync_dialog = Some(SyncDialog::Disable { id: root.id.clone() });
+        confirm_disable(&mut back, true);
+        assert!(back.cloud.syncs.is_empty());
+        assert!(here.join("cat.jpg").is_file() && here.join("fish.jpg").is_file());
+        assert_eq!(cloud::sync::load(&back.cloud.sync_dir, &root.id), cloud::sync::State::default());
     }
 
     /// A drive file offers what a local file does: Open with lists apps for

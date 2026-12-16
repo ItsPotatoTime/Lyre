@@ -212,11 +212,53 @@ tick **Remember it** to keep the password in the system keychain so it opens
 by itself next time. Seafile decrypts the library on the server for your
 sign-in, as its web app does.
 
-Right-click a library for its **Sync mode**. Every library is **Cloud only**
-for now: files stay on the server and are downloaded when opened, as above.
-**Sync to a folder on this PC** is coming.
+Right-click a library for its **Sync mode** (see Syncing a folder below).
 
 Drives linked to a single library before this keep working as they are.
+
+## Syncing a folder
+
+Any folder on a drive, or any Seafile library, can be kept as a real folder on
+this computer. Right-click it and choose **Sync mode** > **Sync to a folder on
+this PC**. Lyre suggests `Lyre Sync/<drive>/<folder>` in your home folder; any
+other folder works, except a whole drive, your home folder itself, system
+folders, Lyre's own data, or a folder inside or around another synced one. A
+folder that already has files asks once more: its files are merged with the
+drive's.
+
+From then on changes on either side reach the other: Lyre looks at the folder
+here every few seconds and asks the drive every minute, or at once with **Sync
+now**. Every other folder stays **Cloud only**: its files are downloaded when
+opened and go back up when saved.
+
+Nothing is lost along the way:
+
+- A file changed on both sides is kept twice: the drive's version under its
+  name, yours as "name (conflict from <this PC> <date>)". **Show conflicts**
+  finds them.
+- A file deleted on the drive goes to the Recycle Bin here, not away. A file
+  deleted here goes to the drive's own trash (Google Drive, OneDrive, Dropbox,
+  Seafile); on other drives Lyre first keeps a copy in its data folder, under
+  `Lyre/sync/backups`.
+- An edit on one side wins over a delete on the other.
+- More than a few deletions at once, more than half the folder, stop the sync
+  until you choose **Delete the files** or **Bring the files back** in the
+  folder's menu. A synced folder that disappeared (an unplugged drive) stops it
+  too.
+- A file still being written, or open in a program that writes to it, waits.
+
+The drive card shows how its synced folders stand, files carry a small mark
+(in step, waiting, conflict), and the rail lists each synced folder under its
+drive. **Pause sync** stops it; choosing **Cloud only** again stops it for good
+and asks whether to keep the folder here (the default) or move it to the
+Recycle Bin.
+
+Limits: sync runs only while Lyre is open, and picks up where it left off at
+the next start. Changes upload and download whole files. Google Docs, Sheets
+and other Google-only files are not synced. On Windows, drive names that
+cannot be file names here (such as `a:b`) are left out. An encrypted Seafile
+library syncs once its password is remembered. Lyre does not yet notice when
+its window comes back to the front; use **Sync now**.
 
 ## Deleting
 

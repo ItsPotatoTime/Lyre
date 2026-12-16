@@ -321,6 +321,6 @@ DESIGN.md               the visual system, as built
 
 ## License
 
-No license has been chosen yet. Third-party marks are absent: the design
-language follows Windows 11 Explorer, but no Microsoft asset is redistributed
-here. Icons are drawn in this repository.
+Lyre is released under the [MIT License](LICENSE). Third-party marks are
+absent: the design language follows Windows 11 Explorer, but no Microsoft asset
+is redistributed here. Icons are drawn in this repository.

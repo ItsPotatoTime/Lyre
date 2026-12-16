@@ -8,8 +8,7 @@ pkgrel=1
 pkgdesc='A fast, cross-platform file manager in the Windows 11 Explorer design language'
 arch=('x86_64')
 url='https://github.com/ItsPotatoTime/Lyre'
-# No license has been chosen for this project yet.
-license=('unknown')
+license=('MIT')
 depends=('webkit2gtk-4.1' 'gtk3' 'libsoup3')
 provides=('lyre')
 conflicts=('lyre')

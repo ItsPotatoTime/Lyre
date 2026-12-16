@@ -3,6 +3,7 @@ name = "lyre-dialog"
 version = "0.4.1"
 edition = "2024"
 description = "Lyre as other apps' Open and Save dialog: a COM server DLL loaded into them"
+license = "MIT"
 publish = false
 
 [lib]

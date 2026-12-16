@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use super::{Account, CloudMsg, Loc, Provider, SavedClient, Secrets, Sender, describe};
+use super::{Account, CloudMsg, Loc, Provider, SavedClient, Secrets, Sender, cache, describe};
 
 /// One end of a transfer.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -47,6 +47,8 @@ pub struct Ctx {
     pub accounts: Vec<Account>,
     pub clients: Vec<SavedClient>,
     pub secrets: Arc<dyn Secrets>,
+    /// Where opened files are kept (see `cache`).
+    pub cache: PathBuf,
 }
 
 impl Ctx {
@@ -67,8 +69,9 @@ pub enum Job {
     Delete { items: Vec<Loc> },
     Rename { from: Loc, to: String },
     NewFolder { parent: Loc, name: String },
-    /// Fetch a file into the local cache so an app can open it.
-    Download { loc: Loc, to: PathBuf },
+    /// Get a file ready to open: the kept copy when the drive still has the
+    /// same file, a fresh download when it changed.
+    Open { loc: Loc },
     /// Put a saved cached copy back where it came from.
     Upload { from: PathBuf, to: Loc },
 }
@@ -81,7 +84,7 @@ impl Job {
             Job::Delete { .. } => "Deleting",
             Job::Rename { .. } => "Renaming",
             Job::NewFolder { .. } => "Creating",
-            Job::Download { .. } => "Downloading",
+            Job::Open { .. } => "Opening",
             Job::Upload { .. } => "Uploading",
         }
     }
@@ -98,6 +101,8 @@ pub enum OpMsg {
         touched: Vec<Loc>,
         /// A downloaded file, ready to be opened.
         downloaded: Option<(Loc, PathBuf)>,
+        /// Something to tell the person beyond the outcome.
+        note: Option<String>,
     },
 }
 
@@ -110,20 +115,20 @@ pub fn delete_recoverable(provider: Provider) -> bool {
 /// reported in `Done`.
 pub fn run(job: Job, ctx: Ctx, cancel: Arc<AtomicBool>, out: Sender) {
     let label = job.label();
-    let mut w = Work { ctx, cancel, out: out.clone(), done: 0, total: 0, bytes: 0, total_bytes: 0, touched: Vec::new() };
+    let mut w = Work { ctx, cancel, out: out.clone(), done: 0, total: 0, bytes: 0, total_bytes: 0, touched: Vec::new(), note: None };
     let mut downloaded = None;
     let result = match job {
         Job::Transfer { sources, target, mv } => w.transfer(sources, target, mv),
         Job::Delete { items } => w.delete(items),
         Job::Rename { from, to } => w.rename(from, &to),
         Job::NewFolder { parent, name } => w.new_folder(parent, &name),
-        Job::Download { loc, to } => w.download(&loc, &to).map(|()| {
-            downloaded = Some((loc, to));
+        Job::Open { loc } => w.open(&loc).map(|path| {
+            downloaded = Some((loc, path));
             1
         }),
         Job::Upload { from, to } => w.upload(&from, to),
     };
-    out.send(CloudMsg::Op(OpMsg::Done { label, result, touched: w.touched, downloaded }));
+    out.send(CloudMsg::Op(OpMsg::Done { label, result, touched: w.touched, downloaded, note: w.note }));
 }
 
 struct Work {
@@ -135,6 +140,7 @@ struct Work {
     bytes: u64,
     total_bytes: u64,
     touched: Vec<Loc>,
+    note: Option<String>,
 }
 
 const CANCELLED: &str = "Stopped";
@@ -248,6 +254,9 @@ impl Work {
                 self.touch(s.parent());
             }
             if mv && self.move_in_place(&src, &dst)? {
+                if let (End::Cloud(s), End::Cloud(d)) = (&src, &dst) {
+                    self.cache_moved(s, Some(d));
+                }
                 self.done += 1;
                 self.report(&name);
                 continue;
@@ -256,6 +265,9 @@ impl Work {
             if mv {
                 self.check()?;
                 self.remove(&src)?;
+                if let End::Cloud(s) = &src {
+                    self.cache_moved(s, None);
+                }
             }
             self.done += 1;
             self.report(&name);
@@ -381,7 +393,9 @@ impl Work {
                 self.report(&name);
             }
         }
-        writer.finish().map_err(|e| format!("{name}: {e}"))
+        writer.finish().map_err(|e| format!("{name}: {e}"))?;
+        self.report(&name);
+        Ok(())
     }
 
     /// Remove a half-written copy after a stop.
@@ -433,6 +447,7 @@ impl Work {
             }
             self.touch(loc.parent());
             self.remove(&End::Cloud(loc.clone()))?;
+            self.cache_moved(&loc, None);
             self.done += 1;
             self.report(loc.name());
         }
@@ -450,11 +465,11 @@ impl Work {
         if self.exists(&End::Cloud(dst.clone()))? {
             return Err(format!("{to} is already there."));
         }
-        if self.move_in_place(&End::Cloud(from.clone()), &End::Cloud(dst.clone()))? {
-            return Ok(1);
+        if !self.move_in_place(&End::Cloud(from.clone()), &End::Cloud(dst.clone()))? {
+            self.copy_item(&End::Cloud(from.clone()), &End::Cloud(dst.clone()))?;
+            self.remove(&End::Cloud(from.clone()))?;
         }
-        self.copy_item(&End::Cloud(from.clone()), &End::Cloud(dst))?;
-        self.remove(&End::Cloud(from))?;
+        self.cache_moved(&from, Some(&dst));
         Ok(1)
     }
 
@@ -469,15 +484,126 @@ impl Work {
         Ok(1)
     }
 
-    fn download(&mut self, loc: &Loc, to: &Path) -> Result<(), String> {
+    /// Get a file ready to open. A kept copy that matches the drive opens with
+    /// no download; one edited here goes back up first; a file changed on the
+    /// drive comes down again. Edits made here are never overwritten.
+    fn open(&mut self, loc: &Loc) -> Result<PathBuf, String> {
         self.total = 1;
-        self.stream(&End::Cloud(loc.clone()), &End::Local(to.to_path_buf()))
+        let root = self.ctx.cache.clone();
+        let to = cache::copy_path(&root, loc);
+        let mut index = cache::load(&root, &loc.account);
+        let entry = index.files.get(&loc.path).cloned();
+        let have = entry.is_some() && to.is_file();
+        let edited = have && index.edited(&root, loc);
+        let op = self.ctx.op(&loc.account)?;
+        let now = match op.stat(&loc.path) {
+            Ok(meta) => cache::Version::of(&meta),
+            // Offline: the copy from last time is better than nothing.
+            Err(e) if e.kind() != opendal::ErrorKind::NotFound && have => {
+                self.note = Some(format!(
+                    "The drive did not answer, so this is the copy of {} from last time. It may be out of date.",
+                    loc.name()
+                ));
+                return Ok(to);
+            }
+            Err(e) => return Err(describe(e)),
+        };
+        if let Some(entry) = entry.filter(|_| have) {
+            if entry.remote.same(&now) {
+                if edited {
+                    self.put_back(&to, loc, &mut index)?;
+                }
+                return Ok(to);
+            }
+            if edited {
+                // Changed in both places: the drive's version is kept beside it.
+                let copy = self.keep_drive_version(loc)?;
+                self.put_back(&to, loc, &mut index)?;
+                self.note = Some(format!(
+                    "{} changed on the drive and here. Your version is on the drive now; the drive's is kept as {copy}.",
+                    loc.name()
+                ));
+                return Ok(to);
+            }
+        }
+        // Download beside the copy and swap it in, so a failure halfway leaves
+        // the old copy whole.
+        let part = to.with_file_name(format!(".{}.lyre-part", loc.name()));
+        if let Some(parent) = to.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        if let Err(e) = self.stream(&End::Cloud(loc.clone()), &End::Local(part.clone())) {
+            let _ = std::fs::remove_file(&part);
+            return Err(e);
+        }
+        std::fs::rename(&part, &to).map_err(|e| e.to_string())?;
+        let local = cache::local_state(&to).unwrap_or_default();
+        index.files.insert(loc.path.clone(), cache::Entry { remote: now, local });
+        cache::save(&root, &loc.account, &index)?;
+        Ok(to)
     }
 
+    /// Keep the kept copies in step with a rename, a move within one drive
+    /// (`to`), or a delete or a move away (`None`).
+    fn cache_moved(&self, from: &Loc, to: Option<&Loc>) {
+        let root = &self.ctx.cache;
+        let mut index = cache::load(root, &from.account);
+        match to {
+            Some(to) if to.account == from.account => index.rename(root, from, to),
+            _ => index.forget(root, from),
+        }
+        let _ = cache::save(root, &from.account, &index);
+    }
+
+    /// Copy the drive's version of a file to "name (cloud copy)" beside it.
+    fn keep_drive_version(&mut self, loc: &Loc) -> Result<String, String> {
+        let parent = loc.parent().ok_or("A drive's root cannot be opened.")?;
+        let name = loc.name();
+        let copy_name = match name.rsplit_once('.') {
+            Some((stem, ext)) if !stem.is_empty() => format!("{stem} (cloud copy).{ext}"),
+            _ => format!("{name} (cloud copy)"),
+        };
+        let dst = self.free_name(&End::Cloud(parent.clone()), &copy_name)?;
+        self.copy_item(&End::Cloud(loc.clone()), &dst)?;
+        self.touch(Some(parent));
+        Ok(dst.name())
+    }
+
+    /// Upload a kept copy and record that it now matches the drive.
+    fn put_back(&mut self, from: &Path, to: &Loc, index: &mut cache::Index) -> Result<(), String> {
+        self.touch(to.parent());
+        self.stream(&End::Local(from.to_path_buf()), &End::Cloud(to.clone()))?;
+        let op = self.ctx.op(&to.account)?;
+        let remote = op.stat(&to.path).map(|m| cache::Version::of(&m)).map_err(describe)?;
+        let local = cache::local_state(from).unwrap_or_default();
+        index.files.insert(to.path.clone(), cache::Entry { remote, local });
+        cache::save(&self.ctx.cache, &to.account, index)
+    }
+
+    /// Put a saved copy back. When the drive changed since the copy came down,
+    /// its version is kept as "name (cloud copy)" first, so neither is lost.
     fn upload(&mut self, from: &Path, to: Loc) -> Result<usize, String> {
         self.total = 1;
-        self.touch(to.parent());
-        self.stream(&End::Local(from.to_path_buf()), &End::Cloud(to))?;
+        let mut index = cache::load(&self.ctx.cache, &to.account);
+        let known = from == cache::copy_path(&self.ctx.cache, &to);
+        if let Some(entry) = index.files.get(&to.path).filter(|_| known).cloned() {
+            let op = self.ctx.op(&to.account)?;
+            if let Ok(meta) = op.stat(&to.path)
+                && !entry.remote.same(&cache::Version::of(&meta))
+            {
+                let copy = self.keep_drive_version(&to)?;
+                self.note = Some(format!(
+                    "{} changed on the drive while you edited it. Your version is saved; the drive's is kept as {copy}.",
+                    to.name()
+                ));
+            }
+        }
+        if known {
+            self.put_back(from, &to, &mut index)?;
+        } else {
+            self.touch(to.parent());
+            self.stream(&End::Local(from.to_path_buf()), &End::Cloud(to))?;
+        }
         Ok(1)
     }
 }
@@ -517,16 +643,6 @@ impl WriteClose for CloudWrite {
     }
 }
 
-/// Where an account's opened files are cached: one folder per account, under
-/// the system's cache directory, with the remote path kept beneath it.
-pub fn cache_path(cache_root: &Path, loc: &Loc) -> PathBuf {
-    let mut p = cache_root.join(&loc.account);
-    for part in loc.path.split('/').filter(|s| !s.is_empty()) {
-        p.push(part);
-    }
-    p
-}
-
 /// The system cache directory Lyre keeps cloud copies in.
 pub fn cache_root() -> PathBuf {
     #[cfg(target_os = "windows")]
@@ -558,9 +674,13 @@ mod tests {
     }
 
     fn run_job(job: Job, accounts: Vec<Account>) -> (Result<usize, String>, Vec<Loc>, Vec<OpMsg>) {
+        let ctx = Ctx { accounts, clients: Vec::new(), secrets: Arc::new(MemorySecrets::default()), cache: std::env::temp_dir().join("lyre-cloud-ops-cache") };
+        run_job_in(job, &ctx)
+    }
+
+    fn run_job_in(job: Job, ctx: &Ctx) -> (Result<usize, String>, Vec<Loc>, Vec<OpMsg>) {
         let (tx, rx) = std::sync::mpsc::channel();
-        let ctx = Ctx { accounts, clients: Vec::new(), secrets: Arc::new(MemorySecrets::default()) };
-        run(job, ctx, Arc::new(AtomicBool::new(false)), Sender { tx, wake: None });
+        run(job, ctx.clone(), Arc::new(AtomicBool::new(false)), Sender { tx, wake: None });
         let msgs: Vec<OpMsg> = rx
             .try_iter()
             .filter_map(|m| match m {
@@ -652,26 +772,85 @@ mod tests {
         assert!(r.unwrap_err().contains("inside itself"));
     }
 
-    #[test]
-    fn downloads_and_uploads_through_the_cache() {
-        let a = drive("A");
-        memory_drive(&a.id).write("Docs/letter.docx", b"v1".to_vec()).unwrap();
-        let loc = Loc::root(&a.id).join("Docs/letter.docx");
-        let cache = std::env::temp_dir().join(format!("lyre-cloud-cache-{}", new_account_id()));
-        let to = cache_path(&cache, &loc);
-        assert!(to.ends_with(Path::new(&a.id).join("Docs").join("letter.docx")));
+    /// Open a file through the cache: what it gave, how many bytes came
+    /// down, and what it had to say.
+    fn open_once(ctx: &Ctx, loc: &Loc) -> (Result<PathBuf, String>, u64, Option<String>) {
         let (tx, rx) = std::sync::mpsc::channel();
-        let ctx = Ctx { accounts: vec![a.clone()], clients: Vec::new(), secrets: Arc::new(MemorySecrets::default()) };
-        run(Job::Download { loc: loc.clone(), to: to.clone() }, ctx.clone(), Arc::new(AtomicBool::new(false)), Sender { tx: tx.clone(), wake: None });
-        let got = rx.try_iter().find_map(|m| match m {
-            CloudMsg::Op(OpMsg::Done { downloaded, .. }) => downloaded,
-            _ => None,
-        });
-        assert_eq!(got, Some((loc.clone(), to.clone())));
-        assert_eq!(std::fs::read(&to).unwrap(), b"v1");
-        std::fs::write(&to, b"v2 edited").unwrap();
-        run(Job::Upload { from: to.clone(), to: loc.clone() }, ctx, Arc::new(AtomicBool::new(false)), Sender { tx, wake: None });
-        assert_eq!(memory_drive(&a.id).read(&loc.path).unwrap().to_vec(), b"v2 edited");
+        run(Job::Open { loc: loc.clone() }, ctx.clone(), Arc::new(AtomicBool::new(false)), Sender { tx, wake: None });
+        let (mut bytes, mut out) = (0, (Err("no outcome".to_string()), None));
+        for m in rx.try_iter() {
+            match m {
+                CloudMsg::Op(OpMsg::Progress { bytes: b, .. }) => bytes = bytes.max(b),
+                CloudMsg::Op(OpMsg::Done { result, downloaded, note, .. }) => {
+                    out = (result.and_then(|_| downloaded.map(|(_, p)| p).ok_or("nothing to open".into())), note);
+                }
+                _ => {}
+            }
+        }
+        (out.0, bytes, out.1)
+    }
+
+    /// A second open uses the kept copy; a change on the drive brings it down
+    /// again; an edit made here goes up first and is never overwritten, and
+    /// when both changed the drive's version is kept beside it.
+    #[test]
+    fn opens_from_the_cache_until_the_drive_changes() {
+        let a = drive("A");
+        let mem = memory_drive(&a.id);
+        mem.write("Videos/clip.mp4", vec![1u8; 4000]).unwrap();
+        let loc = Loc::root(&a.id).join("Videos/clip.mp4");
+        let cache = std::env::temp_dir().join(format!("lyre-cloud-cache-{}", new_account_id()));
+        let ctx = Ctx { accounts: vec![a.clone()], clients: Vec::new(), secrets: Arc::new(MemorySecrets::default()), cache: cache.clone() };
+
+        let (path, bytes, _) = open_once(&ctx, &loc);
+        let path = path.unwrap();
+        assert_eq!(path, cache::copy_path(&cache, &loc));
+        assert_eq!(bytes, 4000, "the first open downloads");
+        let (again, bytes, _) = open_once(&ctx, &loc);
+        assert_eq!((again.unwrap(), bytes), (path.clone(), 0), "the second open does not");
+
+        mem.write("Videos/clip.mp4", vec![2u8; 5000]).unwrap();
+        let (_, bytes, _) = open_once(&ctx, &loc);
+        assert_eq!(bytes, 5000, "a change on the drive comes down");
+        assert_eq!(std::fs::read(&path).unwrap(), vec![2u8; 5000]);
+
+        // Edited here only: it goes up, and the copy stays as it is.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&path, b"cut here").unwrap();
+        let (_, _, note) = open_once(&ctx, &loc);
+        assert_eq!(note, None);
+        assert_eq!(mem.read(&loc.path).unwrap().to_vec(), b"cut here");
+        assert_eq!(std::fs::read(&path).unwrap(), b"cut here");
+        assert_eq!(open_once(&ctx, &loc).1, 0, "after the upload the copy matches the drive");
+
+        // Edited in both places: neither is lost.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&path, b"mine, longer").unwrap();
+        mem.write("Videos/clip.mp4", b"theirs".to_vec()).unwrap();
+        let (_, _, note) = open_once(&ctx, &loc);
+        assert!(note.is_some_and(|n| n.contains("clip (cloud copy).mp4")));
+        assert_eq!(mem.read("Videos/clip.mp4").unwrap().to_vec(), b"mine, longer");
+        assert_eq!(mem.read("Videos/clip (cloud copy).mp4").unwrap().to_vec(), b"theirs");
+
+        // A save noticed by the watcher does the same.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&path, b"saved in its app").unwrap();
+        mem.write("Videos/clip.mp4", b"changed again there".to_vec()).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        run(Job::Upload { from: path.clone(), to: loc.clone() }, ctx.clone(), Arc::new(AtomicBool::new(false)), Sender { tx, wake: None });
+        assert!(rx.try_iter().any(|m| matches!(m, CloudMsg::Op(OpMsg::Done { note: Some(_), .. }))));
+        assert_eq!(mem.read("Videos/clip.mp4").unwrap().to_vec(), b"saved in its app");
+        assert_eq!(mem.read("Videos/clip (cloud copy) (2).mp4").unwrap().to_vec(), b"changed again there");
+
+        // A rename moves the copy with the file; a delete drops it.
+        let (result, _, _) = run_job_in(Job::Rename { from: Loc::root(&a.id).join("Videos"), to: "Films".into() }, &ctx);
+        result.unwrap();
+        let moved = Loc::root(&a.id).join("Films/clip.mp4");
+        assert!(cache::copy_path(&cache, &moved).is_file() && !path.exists());
+        assert_eq!(open_once(&ctx, &moved).1, 0, "the renamed file still opens from its copy");
+        run_job_in(Job::Delete { items: vec![moved.clone()] }, &ctx).0.unwrap();
+        assert!(!cache::copy_path(&cache, &moved).exists());
+        assert!(cache::load(&cache, &a.id).files.is_empty());
         let _ = std::fs::remove_dir_all(cache);
     }
 
@@ -680,7 +859,7 @@ mod tests {
         let a = drive("A");
         memory_drive(&a.id).write("big.bin", vec![0u8; 10]).unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
-        let ctx = Ctx { accounts: vec![a.clone()], clients: Vec::new(), secrets: Arc::new(MemorySecrets::default()) };
+        let ctx = Ctx { accounts: vec![a.clone()], clients: Vec::new(), secrets: Arc::new(MemorySecrets::default()), cache: std::env::temp_dir().join("lyre-cloud-ops-cache") };
         let dir = std::env::temp_dir().join(format!("lyre-cloud-stop-{}", new_account_id()));
         run(
             Job::Transfer { sources: vec![End::Cloud(Loc::root(&a.id).join("big.bin"))], target: End::Local(dir.clone()), mv: false },

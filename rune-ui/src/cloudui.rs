@@ -44,11 +44,17 @@ pub(crate) struct CloudState {
     pub(crate) opened: Vec<Opened>,
     pub(crate) opened_checked: Instant,
     /// A file to open in its app once its download lands.
-    pub(crate) open_after: Option<Loc>,
+    pub(crate) open_after: Option<(Loc, Then)>,
     /// The nickname editor: the account and its draft.
     pub(crate) nickname: Option<(String, TextEdit)>,
     /// The drive waiting for a Disconnect confirmation.
     pub(crate) disconnect: Option<String>,
+    /// The drive waiting for a Clear cached files confirmation.
+    pub(crate) clear_cache: Option<String>,
+    /// Where opened files are kept (see `cloud::cache`).
+    pub(crate) cache_root: PathBuf,
+    /// Each drive's cache size and when it was measured, for its menu.
+    cache_sizes: RefCell<HashMap<String, (Instant, u64)>>,
     /// Where the edit closures land when the dialog they belong to is gone.
     scratch: TextEdit,
     /// Each card's More button, so its menu opens under it.
@@ -82,6 +88,9 @@ impl CloudState {
             open_after: None,
             nickname: None,
             disconnect: None,
+            clear_cache: None,
+            cache_root: ops::cache_root(),
+            cache_sizes: RefCell::new(HashMap::new()),
             scratch: TextEdit::new(""),
             more_rects: RefCell::new(HashMap::new()),
         }
@@ -91,8 +100,26 @@ impl CloudState {
         self.accounts.iter().find(|a| a.id == id)
     }
 
+    /// Bytes one drive's kept copies take, measured at most every few seconds.
+    pub(crate) fn cache_size(&self, id: &str) -> u64 {
+        let mut sizes = self.cache_sizes.borrow_mut();
+        match sizes.get(id) {
+            Some((at, size)) if at.elapsed() < std::time::Duration::from_secs(3) => *size,
+            _ => {
+                let size = cloud::cache::size(&self.cache_root, id);
+                sizes.insert(id.to_string(), (Instant::now(), size));
+                size
+            }
+        }
+    }
+
     fn ctx(&self) -> ops::Ctx {
-        ops::Ctx { accounts: self.accounts.clone(), clients: self.clients.clone(), secrets: self.secrets.clone() }
+        ops::Ctx {
+            accounts: self.accounts.clone(),
+            clients: self.clients.clone(),
+            secrets: self.secrets.clone(),
+            cache: self.cache_root.clone(),
+        }
     }
 }
 
@@ -109,6 +136,18 @@ pub(crate) fn display_name(s: &App, path: &str) -> String {
         }
         Some(loc) => loc.name().to_string(),
         None => path_name(path),
+    }
+}
+
+/// Where a drive item lives, as people read it: the drive's name and the
+/// folders down to the item.
+pub(crate) fn display_parent(s: &App, path: &str) -> String {
+    let Some(loc) = Loc::parse(path) else { return String::new() };
+    let drive = s.cloud.account(&loc.account).map(Account::title).unwrap_or_else(|| "Cloud drive".into());
+    match loc.parent() {
+        Some(parent) if !parent.is_root() => format!("{drive}/{}", parent.path),
+        Some(_) => drive,
+        None => "Cloud".into(),
     }
 }
 
@@ -384,8 +423,16 @@ fn absorb(s: &mut App) -> bool {
                     }
                 }
             }
-            CloudMsg::Op(ops::OpMsg::Done { label, result, touched, downloaded }) => {
+            CloudMsg::Kind { loc, is_dir } => match is_dir {
+                Ok(true) => go_remote(s, loc),
+                Ok(false) => open_file(s, &loc.to_uri()),
+                Err(e) => s.notice = e,
+            },
+            CloudMsg::Op(ops::OpMsg::Done { label, result, touched, downloaded, note }) => {
                 job_done(s, label, result, touched, downloaded);
+                if let Some(note) = note {
+                    s.notice = note;
+                }
             }
         }
     }
@@ -436,11 +483,14 @@ fn job_done(
     }
     if let Some((loc, path)) = downloaded
         && result.is_ok()
-        && s.cloud.open_after.as_ref() == Some(&loc)
+        && s.cloud.open_after.as_ref().is_some_and(|(l, _)| *l == loc)
+        && let Some((_, then)) = s.cloud.open_after.take()
     {
-        s.cloud.open_after = None;
-        open_local_copy(s, loc, path);
+        open_local_copy(s, loc, path, then);
         return;
+    }
+    if result.is_err() {
+        s.cloud.open_after = None;
     }
     s.notice = notice;
 }
@@ -563,12 +613,35 @@ pub(crate) fn start_new_folder(s: &mut App, parent: &Path, name: String) {
 
 // ---------------------------------------------------------------- opening ----
 
+/// What to do with a drive file once its kept copy is ready.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Then {
+    /// Its default app.
+    Default,
+    /// One app from the Open with list, by its id.
+    App(String),
+    /// The system's own app picker.
+    Picker,
+    /// An item of Windows' menu, by its id.
+    Shell(String),
+}
+
 /// Open a file from a drive: Google's own documents in the browser, anything
 /// else downloaded to the cache and handed to its app.
 pub(crate) fn open_file(s: &mut App, path: &str) {
+    open_file_then(s, path, Then::Default);
+}
+
+/// Get a drive file's kept copy ready, then do `then` with it.
+pub(crate) fn open_file_then(s: &mut App, path: &str, then: Then) {
+    s.menu = None;
     let Some(loc) = Loc::parse(path) else { return };
     let native = s.entries.iter().find(|e| e.path == path).is_some_and(|e| e.type_label.starts_with("Google "));
     if native {
+        if then != Then::Default {
+            s.notice = format!("{} is a Google document with no file to hand to an app. Open it in the browser instead.", loc.name());
+            return;
+        }
         // OpenDAL does not hand out Drive's file ids, so the browser is sent
         // to the file by name, which Drive's search finds first.
         let url = format!("https://drive.google.com/drive/search?q={}", url_encode(loc.name()));
@@ -578,9 +651,48 @@ pub(crate) fn open_file(s: &mut App, path: &str) {
         };
         return;
     }
-    let to = ops::cache_path(&ops::cache_root(), &loc);
-    s.cloud.open_after = Some(loc.clone());
-    start_job(s, ops::Job::Download { loc, to }, 1);
+    // The kept copy opens at once when the drive still has the same file;
+    // the worker checks, so a slow drive never holds the window.
+    if start_job(s, ops::Job::Open { loc: loc.clone() }, 1) {
+        s.cloud.open_after = Some((loc, then));
+    }
+}
+
+/// A local file that stands for a drive file when the system is asked what
+/// it can do with one: its kept copy when there is one, else an empty file of
+/// the same name, which has the same type. Anything else is returned as is.
+pub(crate) fn stand_in(s: &App, path: &str) -> String {
+    let Some(loc) = Loc::parse(path).filter(|l| !l.is_root()) else { return path.to_string() };
+    let copy = cloud::cache::copy_path(&s.cloud.cache_root, &loc);
+    if copy.is_file() {
+        return copy.to_string_lossy().into_owned();
+    }
+    let blank = s.cloud.cache_root.join(".stand-in").join(loc.name());
+    if !blank.is_file() {
+        let _ = fs::create_dir_all(blank.parent().unwrap_or(&s.cloud.cache_root));
+        let _ = fs::write(&blank, b"");
+    }
+    blank.to_string_lossy().into_owned()
+}
+
+/// Open a drive path saved in the rail or in favorites, which may be a folder
+/// or a file: the drive is asked which, then it is shown or opened.
+pub(crate) fn open_saved(s: &mut App, path: &str) {
+    let Some(loc) = Loc::parse(path) else { return };
+    let Some(account) = s.cloud.account(&loc.account).cloned() else {
+        s.notice = "That cloud drive is no longer linked".into();
+        return;
+    };
+    if loc.is_root() {
+        return go_remote(s, loc);
+    }
+    let (clients, secrets, out) = (s.cloud.clients.clone(), s.cloud.secrets.clone(), sender(s));
+    std::thread::spawn(move || {
+        let is_dir = cloud::operator(&account, secrets.as_ref(), &clients)
+            .and_then(|op| op.stat(&loc.path).or_else(|_| op.stat(&loc.dir_path())).map_err(cloud::describe))
+            .map(|meta| meta.is_dir());
+        out.send(CloudMsg::Kind { loc, is_dir });
+    });
 }
 
 fn url_encode(text: &str) -> String {
@@ -594,8 +706,26 @@ fn url_encode(text: &str) -> String {
     out
 }
 
-fn open_local_copy(s: &mut App, loc: Loc, path: PathBuf) {
-    let opened = open_with_default(&path);
+fn open_local_copy(s: &mut App, loc: Loc, path: PathBuf, then: Then) {
+    #[cfg(test)]
+    HANDED.with(|h| h.borrow_mut().push((then.clone(), path.clone())));
+    // Tests hand files over the way the window does, but never start an app.
+    let opened = if cfg!(test) {
+        Ok(())
+    } else {
+        match then {
+            Then::Default => open_with_default(&path),
+            Then::App(id) => {
+                crate::launch_local_with(s, &path.to_string_lossy(), &id);
+                Ok(())
+            }
+            Then::Picker => crate::pick_app_for_local(&path.to_string_lossy()),
+            Then::Shell(id) => {
+                crate::run_shell_item_on(s, &path.to_string_lossy(), &id);
+                Ok(())
+            }
+        }
+    };
     s.notice = match opened {
         Ok(()) => format!("Opened {}. Saving it puts it back on the drive.", loc.name()),
         Err(e) => e,
@@ -603,6 +733,12 @@ fn open_local_copy(s: &mut App, loc: Loc, path: PathBuf) {
     let modified = fs::metadata(&path).and_then(|m| m.modified()).ok();
     s.cloud.opened.retain(|o| o.loc != loc);
     s.cloud.opened.push(Opened { loc, path, modified });
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What tests asked to hand to an app, in order.
+    pub(crate) static HANDED: RefCell<Vec<(Then, PathBuf)>> = const { RefCell::new(Vec::new()) };
 }
 
 fn open_with_default(path: &Path) -> Result<(), String> {
@@ -698,12 +834,47 @@ fn disconnect(s: &mut App, id: &str) {
     s.favorites.retain(|p| !p.starts_with(&prefix));
     s.cloud.opened.retain(|o| o.loc.account != id);
     s.cloud.selected = None;
+    // Its kept copies go too: nothing can put them back on a drive that is gone.
+    cloud::cache::clear(&s.cloud.cache_root, id, false);
+    s.cloud.cache_sizes.borrow_mut().remove(id);
     // Without accounts the provider's app registration has nothing to serve;
     // keep it, so linking another account needs only "Sign in".
     s.notice = format!("{} was disconnected", account.title());
     if current(s).is_some_and(|loc| loc.account == id) {
         show_cloud(s);
     }
+}
+
+/// "Clear cached files (size)", for a drive's menu on its card or in the rail.
+pub(crate) fn cache_menu_item(s: &App, p: Paint, id: &str, rows: &mut Vec<El>, h: &mut f32) {
+    let size = s.cloud.cache_size(id);
+    let label = if size == 0 { "Clear cached files".to_string() } else { format!("Clear cached files ({})", format_size(size)) };
+    let id = id.to_string();
+    rows.push(menu_item(p, &label, Some(Ico::Delete), None, size == 0).on_press(move |s: &mut App| {
+        s.menu = None;
+        if s.cloud.cache_size(&id) > 0 {
+            s.cloud.clear_cache = Some(id.clone());
+        }
+    }));
+    *h += MENU_ROW_H;
+}
+
+/// Remove a drive's kept copies, except ones edited here and not yet back on
+/// the drive: those stay, so no edit is lost.
+pub(crate) fn clear_cache(s: &mut App, id: &str) {
+    if s.cloud.busy {
+        s.notice = "Wait for the current operation to finish".into();
+        return;
+    }
+    let cleared = cloud::cache::clear(&s.cloud.cache_root, id, true);
+    s.cloud.cache_sizes.borrow_mut().remove(id);
+    s.cloud.opened.retain(|o| o.loc.account != id || o.path.exists());
+    let freed = format_size(cleared.freed);
+    s.notice = match cleared.kept {
+        0 => format!("Cleared {freed} of cached files"),
+        1 => format!("Cleared {freed}. One file edited here is not on the drive yet, so it was kept."),
+        n => format!("Cleared {freed}. {n} files edited here are not on the drive yet, so they were kept."),
+    };
 }
 
 // --------------------------------------------------------------- the page ----
@@ -1181,6 +1352,7 @@ pub(crate) fn drive_menu(s: &App, p: Paint, index: usize, rows: &mut Vec<El>, h:
         ),
     );
     *h += MENU_ROW_H;
+    cache_menu_item(s, p, &account.id, rows, h);
     let id = account.id.clone();
     rows.push(menu_item(p, "Check again", Some(Ico::Refresh), None, false).on_press(move |s: &mut App| {
         s.menu = None;
@@ -1608,8 +1780,20 @@ pub(crate) fn add_key(s: &mut App, key: &Key) -> bool {
     !typing
 }
 
-/// Keys while a nickname or a disconnect confirmation is open.
+/// Keys while a nickname, a disconnect or a clear-cache confirmation is open.
 pub(crate) fn page_key(s: &mut App, key: &Key) -> Option<bool> {
+    if s.cloud.clear_cache.is_some() {
+        match key {
+            Key::Escape => s.cloud.clear_cache = None,
+            Key::Enter => {
+                if let Some(id) = s.cloud.clear_cache.take() {
+                    clear_cache(s, &id);
+                }
+            }
+            _ => {}
+        }
+        return Some(true);
+    }
     if s.cloud.disconnect.is_some() {
         match key {
             Key::Escape => s.cloud.disconnect = None,
@@ -1656,6 +1840,9 @@ pub(crate) fn page_key(s: &mut App, key: &Key) -> Option<bool> {
 pub(crate) fn overlay(s: &App, p: Paint) -> El {
     if let Some(id) = &s.cloud.disconnect {
         return disconnect_overlay(s, p, id);
+    }
+    if let Some(id) = &s.cloud.clear_cache {
+        return clear_cache_overlay(s, p, id);
     }
     let Some(flow) = &s.cloud.add else {
         return el().key("cloud-overlay-none");
@@ -2269,6 +2456,59 @@ fn disconnect_overlay(s: &App, p: Paint, id: &str) -> El {
         .child(panel)
 }
 
+fn clear_cache_overlay(s: &App, p: Paint, id: &str) -> El {
+    let name = s.cloud.account(id).map(Account::title).unwrap_or_default();
+    let size = format_size(s.cloud.cache_size(id));
+    let pending = cloud::cache::load(&s.cloud.cache_root, id).pending(&s.cloud.cache_root, id).len();
+    let mut body = format!(
+        "The {size} of files opened from {name} are removed from this computer. They stay on the drive, and open again with a fresh download."
+    );
+    if pending > 0 {
+        body.push_str(if pending == 1 {
+            " One file edited here is not on the drive yet; it is kept."
+        } else {
+            " Files edited here that are not on the drive yet are kept."
+        });
+    }
+    let panel = style_panel(
+        col()
+            .key("cloud-clear-panel")
+            .w(420.0)
+            .px(20.0)
+            .py(18.0)
+            .gap(14.0)
+            .on_press(|_s: &mut App| {})
+            .transition(Transition::offset(0.0, 8.0).combined(Transition::scale(0.96)).combined(Transition::opacity()))
+            .transition_motion(Curve::tween(MENU_ENTER, DECELERATE), Curve::tween(MENU_EXIT, Easing::EASE_IN))
+            .child(text("Clear cached files?").font(TILE_TEXT).color(p.text))
+            .child(text(body).font(UI_TEXT).color(p.secondary).w_full().wrap())
+            .child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .child(el().grow(1.0))
+                    .child(
+                        dialog_button(p, "Cancel", false, false)
+                            .key("clear-cache-cancel")
+                            .on_press(|s: &mut App| s.cloud.clear_cache = None),
+                    )
+                    .child(dialog_button(p, "Clear", true, true).key("clear-cache-confirm").on_press(|s: &mut App| {
+                        if let Some(id) = s.cloud.clear_cache.take() {
+                            clear_cache(s, &id);
+                        }
+                    })),
+            ),
+        s,
+        p,
+    );
+    el().key("cloud-clear-overlay")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .fill(Color::BLACK.alpha(if s.dark { 0.18 } else { 0.10 }))
+        .on_press(|s: &mut App| s.cloud.clear_cache = None)
+        .center()
+        .child(panel)
+}
+
 // ----------------------------------------------------------- remote folders ----
 
 /// A remote folder: the file list once it has answered, a skeleton while it
@@ -2467,9 +2707,19 @@ pub(crate) fn scene(s: &mut App, which: &str) {
 mod tests {
     use super::*;
 
+    /// A folder removed however a test ends, a failed assertion included.
+    struct Gone(PathBuf);
+    impl Drop for Gone {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     /// A window with no drives of the machine's own and secrets kept in memory.
     fn init_for_tests() -> App {
         let mut s = init();
+        // Never the real cache: each window in a test keeps copies of its own.
+        s.cloud.cache_root = std::env::temp_dir().join(format!("lyre-cloud-test-cache-{}", cloud::new_account_id()));
         s.cloud.accounts.clear();
         s.cloud.clients.clear();
         s.pinned.clear();
@@ -2740,6 +2990,138 @@ mod tests {
         names
     }
 
+    /// A drive file offers what a local file does: Open with lists apps for
+    /// its type, Windows' items are read for a local file standing in for it,
+    /// and each runs on the kept copy, fetched first. A pinned or favorite
+    /// drive file opens, and a folder shows.
+    #[test]
+    fn a_drive_file_has_the_menu_a_local_file_has() {
+        let (mut s, id) = with_drive();
+        let _gone = Gone(s.cloud.cache_root.clone());
+        cloud::memory_drive(&id).write("Talks/deck.pptx", b"slides".to_vec()).unwrap();
+        go_remote(&mut s, Loc::root(&id).join("Talks"));
+        settle(&mut s, |s| s.cloud.listing.is_none());
+        let deck = Loc::root(&id).join("Talks/deck.pptx").to_uri();
+        let at = s.entries.iter().position(|e| e.path == deck).unwrap();
+
+        // Windows is asked about a local file of the same name, never a drive path.
+        let target = crate::item_shell_target(&s, at).unwrap();
+        let standing = PathBuf::from(&target.paths[0]);
+        assert!(standing.is_file() && standing.file_name().unwrap() == "deck.pptx", "{standing:?}");
+        assert!(!cloud::is_cloud(&target.paths[0]));
+        s.customize_item = Some(deck.clone());
+        assert_eq!(crate::customize_target(&s).paths, target.paths, "customize lists the same items");
+        // Commands that would act on the copy as a file here are left out.
+        assert!(!crate::shellmenu::fits_a_copy("shell|v:delete"));
+        assert!(!crate::shellmenu::fits_a_copy("shell|v:rename"));
+        assert!(crate::shellmenu::fits_a_copy("shell|v:print"));
+        assert!(crate::shellmenu::fits_a_copy("shell|t:7-zip > add to archive..."));
+
+        // An app from Open with gets the kept copy, after it comes down.
+        HANDED.with(|h| h.borrow_mut().clear());
+        crate::launch_with(&mut s, &deck, "app-id");
+        finished(&mut s);
+        let copy = cloud::cache::copy_path(&s.cloud.cache_root, &Loc::parse(&deck).unwrap());
+        assert_eq!(HANDED.with(|h| h.borrow().clone()), vec![(Then::App("app-id".into()), copy.clone())]);
+        assert_eq!(fs::read(&copy).unwrap(), b"slides");
+        assert_eq!(crate::item_shell_target(&s, at).unwrap().paths, vec![copy.to_string_lossy().into_owned()]);
+        open_file_then(&mut s, &deck, Then::Shell("shell|v:print".into()));
+        finished(&mut s);
+        assert_eq!(HANDED.with(|h| h.borrow().last().cloned()), Some((Then::Shell("shell|v:print".into()), copy.clone())));
+        assert!(s.cloud.opened.iter().any(|o| o.path == copy), "a save from that app goes back up");
+        // A folder has no file to hand over.
+        let talks = s.entries.iter().position(|e| e.is_dir);
+        if let Some(folder) = talks {
+            assert!(crate::item_shell_target(&s, folder).is_none());
+        }
+
+        // Saved in the rail or favorites: a file opens, a folder shows.
+        open_saved(&mut s, &deck);
+        settle(&mut s, |s| !s.cloud.busy && HANDED.with(|h| h.borrow().len() == 3));
+        assert_eq!(HANDED.with(|h| h.borrow().last().cloned()), Some((Then::Default, copy.clone())));
+        let photos = Loc::root(&id).join("Photos").to_uri();
+        open_saved(&mut s, &photos);
+        settle(&mut s, |s| s.root.as_os_str() == photos.as_str());
+        assert_eq!(display_parent(&s, &deck), "Work/Talks");
+        assert_eq!(display_parent(&s, &photos), "Work");
+    }
+
+    /// Opening the same file twice downloads it once; a change on the server
+    /// brings it down again; clearing a drive's cache keeps an edit that is
+    /// not back yet and leaves other drives alone; disconnecting clears all.
+    #[test]
+    fn opened_files_are_kept_until_the_server_changes_them() {
+        let mut dav = cloud::davtest::Dav::start();
+        let mut s = init_for_tests();
+        let _gone = Gone(s.cloud.cache_root.clone());
+        let a = add_dav(&mut s, &dav, "erin");
+        let b = add_dav(&mut s, &dav, "finn");
+        std::fs::write(dav.root.join("erin").join("film.mp4"), vec![3u8; 50_000]).unwrap();
+        std::fs::write(dav.root.join("erin").join("slides.pptx"), b"deck").unwrap();
+        std::fs::write(dav.root.join("finn").join("song.mp3"), b"la la").unwrap();
+        let gets = || dav.gets.load(std::sync::atomic::Ordering::Relaxed);
+        let film = Loc::parse(&at(&a, "film.mp4").to_string_lossy()).unwrap();
+        let copy = cloud::cache::copy_path(&s.cloud.cache_root, &film);
+
+        let before = gets();
+        open_file(&mut s, &at(&a, "film.mp4").to_string_lossy());
+        finished(&mut s);
+        assert!(gets() > before, "the first open downloads: {}", s.notice);
+        assert_eq!(std::fs::read(&copy).unwrap().len(), 50_000);
+        let before = gets();
+        open_file(&mut s, &at(&a, "film.mp4").to_string_lossy());
+        finished(&mut s);
+        assert_eq!(gets(), before, "the second open does not: {}", s.notice);
+        assert!(s.notice.starts_with("Opened film.mp4"), "{}", s.notice);
+
+        // The index outlives the window: a restarted one still has the copy.
+        let mut back = restarted(&s);
+        back.cloud.cache_root = s.cloud.cache_root.clone();
+        back.cloud.secrets = s.cloud.secrets.clone();
+        open_file(&mut back, &at(&a, "film.mp4").to_string_lossy());
+        finished(&mut back);
+        assert_eq!(gets(), before, "nor does one after a restart: {}", back.notice);
+
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(dav.root.join("erin").join("film.mp4"), vec![4u8; 60_000]).unwrap();
+        open_file(&mut s, &at(&a, "film.mp4").to_string_lossy());
+        finished(&mut s);
+        assert!(gets() > before, "a change on the server comes down");
+        assert_eq!(std::fs::read(&copy).unwrap(), vec![4u8; 60_000]);
+
+        // An edit that could not go up yet, and a copy of another drive.
+        open_file(&mut s, &at(&a, "slides.pptx").to_string_lossy());
+        finished(&mut s);
+        open_file(&mut s, &at(&b, "song.mp3").to_string_lossy());
+        finished(&mut s);
+        s.cloud.opened.clear();
+        let slides = cloud::cache::copy_path(&s.cloud.cache_root, &Loc::parse(&at(&a, "slides.pptx").to_string_lossy()).unwrap());
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&slides, b"deck, edited offline").unwrap();
+        assert_eq!(s.cloud.cache_size(&a), 60_000 + "deck, edited offline".len() as u64);
+        s.cloud.clear_cache = Some(a.clone());
+        assert!(page_key(&mut s, &Key::Enter).is_some());
+        assert!(s.notice.contains("was kept"), "{}", s.notice);
+        assert!(!copy.exists(), "the cached film is gone");
+        assert!(slides.is_file(), "the edit that is not back yet stays");
+        let song = cloud::cache::copy_path(&s.cloud.cache_root, &Loc::parse(&at(&b, "song.mp3").to_string_lossy()).unwrap());
+        assert!(song.is_file(), "another drive keeps its copies");
+        // The kept edit goes up the next time the file opens.
+        open_file(&mut s, &at(&a, "slides.pptx").to_string_lossy());
+        finished(&mut s);
+        assert_eq!(std::fs::read(dav.root.join("erin").join("slides.pptx")).unwrap(), b"deck, edited offline");
+
+        // With the server gone, the copy from last time still opens, with a word.
+        dav.stop();
+        open_file(&mut s, &at(&b, "song.mp3").to_string_lossy());
+        finished(&mut s);
+        assert!(s.notice.contains("may be out of date"), "{}", s.notice);
+        assert_eq!(s.cloud.opened.last().map(|o| o.path.clone()), Some(song.clone()));
+
+        disconnect(&mut s, &b);
+        assert!(!song.exists() && !s.cloud.cache_root.join(&b).exists(), "disconnecting clears the drive's copies");
+    }
+
     /// Every drive action against a real WebDAV server: two accounts on one
     /// server, a local folder, and the server going away at the end.
     #[test]
@@ -2774,12 +3156,6 @@ mod tests {
         let local = std::env::temp_dir().join(format!("lyre-dav-local-{}", cloud::new_account_id()));
         std::fs::create_dir_all(&local).unwrap();
         // Removed however the test ends, a failed assertion included.
-        struct Gone(PathBuf);
-        impl Drop for Gone {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
         let _gone = Gone(local.clone());
         std::fs::write(local.join("report.txt"), b"local").unwrap();
         start_transfer(&mut s, vec![local.join("report.txt")], false, at(&a, "Docs"));
@@ -2814,13 +3190,13 @@ mod tests {
         finished(&mut s);
         assert!(!server_b.join("Photos").exists(), "{}", s.notice);
 
-        // Open: the file comes down to a local copy, and a save goes back up.
-        let copy = local.join("opened").join("todo.txt");
-        start_job(&mut s, ops::Job::Download { loc: Loc::parse(&at(&a, "todo.txt").to_string_lossy()).unwrap(), to: copy.clone() }, 1);
+        // Open: the file comes down to a kept copy, and a save goes back up.
+        let _gone_cache = Gone(s.cloud.cache_root.clone());
+        open_file(&mut s, &at(&a, "todo.txt").to_string_lossy());
         finished(&mut s);
+        let copy = cloud::cache::copy_path(&s.cloud.cache_root, &Loc::parse(&at(&a, "todo.txt").to_string_lossy()).unwrap());
         assert_eq!(std::fs::read(&copy).unwrap(), b"hello", "{}", s.notice);
-        let modified = std::fs::metadata(&copy).and_then(|m| m.modified()).ok();
-        s.cloud.opened.push(Opened { loc: Loc::parse(&at(&a, "todo.txt").to_string_lossy()).unwrap(), path: copy.clone(), modified });
+        assert!(s.cloud.opened.iter().any(|o| o.path == copy));
         std::thread::sleep(std::time::Duration::from_millis(20));
         std::fs::write(&copy, b"edited in its app").unwrap();
         s.cloud.opened_checked = Instant::now() - std::time::Duration::from_secs(3);

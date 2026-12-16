@@ -33,10 +33,36 @@ nickname is what the rail, tabs and breadcrumbs show.
 - Passwords, keys and sign-in tokens are only in the system keychain: Windows
   Credential Manager, the macOS Keychain, or the Secret Service (GNOME Keyring,
   KWallet) on Linux, under "Lyre cloud drives".
-- **Disconnect** (right-click the card) removes both, and the drive's pins.
-- Files opened from a drive are downloaded to a cache folder (`Lyre/cloud` under
-  the local app data, `~/Library/Caches` or `$XDG_CACHE_HOME`). Saving the file
-  in its app puts it back on the drive.
+- **Disconnect** (right-click the card) removes both, the drive's pins and its
+  cached files.
+
+## Opening files
+
+A file opened from a drive is downloaded once and kept in a cache folder
+(`Lyre/cloud` under the local app data, `~/Library/Caches` or
+`$XDG_CACHE_HOME`), one folder per drive with an index beside it.
+
+- Opening it again asks the drive whether the file changed (its entity tag,
+  else its checksum, else its time and size). If not, the kept copy opens with
+  no download. If it did, it is downloaded again.
+- Saving the file in its app puts it back on the drive.
+- A copy edited here that has not gone back up yet (the drive was offline) is
+  never overwritten: it goes up the next time the file opens. When the file also
+  changed on the drive, the drive's version is kept beside it as
+  "name (cloud copy)" and Lyre says so.
+- When the drive does not answer, the kept copy opens with a note that it may be
+  out of date.
+- Renames, moves and deletes made in Lyre move or drop the kept copies.
+- **Clear cached files** on a drive's menu (its card, or its pin in the
+  sidebar) shows how much the copies take and removes them after a
+  confirmation. Copies edited here and not back on the drive yet are kept.
+
+A drive file's right-click menu matches a local file's: **Open with** lists the
+apps for its type, and the Windows items turned on in **Customize context
+menu** are offered. Each runs on the kept copy, refreshed first. Windows items
+that would act on the copy as a file of this computer (Delete, Rename,
+Properties, Copy as path and the like) are left out. **Copy path** copies the
+drive address Lyre's address bar opens.
 
 ## Google Drive setup
 

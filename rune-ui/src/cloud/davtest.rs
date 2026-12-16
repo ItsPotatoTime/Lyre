@@ -8,7 +8,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -20,6 +20,8 @@ pub struct Dav {
     pub url: String,
     /// The folder it serves.
     pub root: PathBuf,
+    /// How many file downloads (GET) it answered.
+    pub gets: Arc<AtomicUsize>,
     addr: SocketAddr,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
@@ -32,20 +34,21 @@ impl Dav {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let stop = Arc::new(AtomicBool::new(false));
+        let gets = Arc::new(AtomicUsize::new(0));
         let thread = {
-            let (root, stop) = (root.clone(), stop.clone());
+            let (root, stop, gets) = (root.clone(), stop.clone(), gets.clone());
             std::thread::spawn(move || {
                 for stream in listener.incoming() {
                     if stop.load(Ordering::Relaxed) {
                         break;
                     }
                     let Ok(stream) = stream else { continue };
-                    let (root, stop) = (root.clone(), stop.clone());
-                    std::thread::spawn(move || serve(stream, &root, &stop));
+                    let (root, stop, gets) = (root.clone(), stop.clone(), gets.clone());
+                    std::thread::spawn(move || serve(stream, &root, &stop, &gets));
                 }
             })
         };
-        Dav { url: format!("http://{addr}"), root, addr, stop, thread: Some(thread) }
+        Dav { url: format!("http://{addr}"), root, gets, addr, stop, thread: Some(thread) }
     }
 
     /// Stop answering, as a server that went offline. The folder stays.
@@ -79,7 +82,7 @@ impl Request {
 }
 
 /// Answer requests on one connection until the client closes it.
-fn serve(stream: TcpStream, root: &Path, stop: &AtomicBool) {
+fn serve(stream: TcpStream, root: &Path, stop: &AtomicBool, gets: &AtomicUsize) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
     let Ok(mut out) = stream.try_clone() else { return };
     let mut reader = BufReader::new(stream);
@@ -88,6 +91,9 @@ fn serve(stream: TcpStream, root: &Path, stop: &AtomicBool) {
         // A stopped server drops kept-alive connections without an answer.
         if stop.load(Ordering::Relaxed) {
             return;
+        }
+        if req.method == "GET" {
+            gets.fetch_add(1, Ordering::Relaxed);
         }
         let (status, headers, body) = respond(&req, root);
         let head_only = req.method == "HEAD";
@@ -259,8 +265,10 @@ fn propfind(req: &Request, root: &Path, rel: &Path) -> Reply {
             "<D:resourcetype><D:collection/></D:resourcetype>".to_string()
         } else {
             format!(
-                "<D:resourcetype/><D:getcontentlength>{}</D:getcontentlength><D:getcontenttype>application/octet-stream</D:getcontenttype>",
-                meta.len()
+                "<D:resourcetype/><D:getcontentlength>{}</D:getcontentlength><D:getcontenttype>application/octet-stream</D:getcontenttype><D:getetag>\"{}-{}\"</D:getetag>",
+                meta.len(),
+                meta.len(),
+                meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos())
             )
         };
         xml.push_str(&format!(

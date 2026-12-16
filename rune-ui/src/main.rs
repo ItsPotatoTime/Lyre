@@ -1021,6 +1021,9 @@ struct App {
     shell_built_at: Option<Instant>,
     /// The target and items a read is under way for.
     shell_pending: Option<(shellmenu::Target, shellmenu::Wanted)>,
+    /// An item of Windows' menu to run once the menu for a drive file's kept
+    /// copy is read: the copy's path and the item's id.
+    shell_run_after: Option<(String, String)>,
     /// Until when a right-click menu waits for that read before it shows.
     shell_hold: Option<Instant>,
     /// Whether the shell thread was started ahead of the first right-click.
@@ -1031,6 +1034,9 @@ struct App {
     shell_rx: std::sync::mpsc::Receiver<ShellMsg>,
     /// Signature of the persisted state; poll writes to disk when it changes.
     prefs_sig: String,
+    /// The store this window read, and each setting as it last read or wrote
+    /// it there (see `persist_to`).
+    prefs_saved: RefCell<(String, std::collections::BTreeMap<String, serde_json::Value>)>,
     /// Real shell icons keyed by type/path, and decoded image previews by path.
     icon_cache: RefCell<HashMap<String, Pixels>>,
     /// The icon worker's channels and how many extractions are still running.
@@ -1953,6 +1959,7 @@ fn load_prefs_from(s: &mut App, id: &str) {
     if let Some(size) = prefs.get::<(u32, u32)>("window_size") {
         s.window_settled = size;
     }
+    mark_prefs_saved(s, id);
 }
 
 /// Write the whole view state and collections; poll calls this once per change.
@@ -1961,8 +1968,45 @@ fn persist(s: &App) {
 }
 
 /// The same save against a named store, for tests.
+///
+/// Only what this window changed is written. Every window of Lyre, an installed
+/// copy and a development build alike, shares one store, and each holds the
+/// settings it read at launch: writing all of them put back an old menu
+/// customization, or old pins, whenever another window saved anything at all.
 fn persist_to(s: &App, id: &str) {
     let mut prefs = rune::prefs::Prefs::open(id);
+    let mut known = s.prefs_saved.borrow_mut();
+    // Another store than the one read gets everything.
+    if known.0 != id {
+        *known = (id.to_string(), std::collections::BTreeMap::new());
+    }
+    let saved = &mut known.1;
+    store_prefs(s, &mut |key, value| {
+        if saved.get(key) != Some(&value) {
+            let _ = prefs.set(key, &value);
+            saved.insert(key.to_string(), value);
+        }
+    });
+    // Lyre-only "Open with" defaults, which older builds kept per extension on
+    // Windows, are gone: the system's own default wins.
+    let _ = prefs.remove("openwith_defaults");
+}
+
+/// Remember the settings as this window has them, so a save writes only what
+/// changes from here on.
+fn mark_prefs_saved(s: &App, id: &str) {
+    let mut saved = std::collections::BTreeMap::new();
+    store_prefs(s, &mut |key, value| {
+        saved.insert(key.to_string(), value);
+    });
+    *s.prefs_saved.borrow_mut() = (id.to_string(), saved);
+}
+
+/// Every saved setting, handed to `put` by key.
+fn store_prefs(s: &App, put: &mut dyn FnMut(&str, serde_json::Value)) {
+    fn json<T: serde::Serialize + ?Sized>(value: &T) -> serde_json::Value {
+        serde_json::to_value(value).unwrap_or_default()
+    }
     let settings = (
         s.sort,
         s.sort_desc,
@@ -1975,38 +2019,37 @@ fn persist_to(s: &App, id: &str) {
         s.show_hidden,
         s.dark,
     );
-    let _ = prefs.set("settings", &settings);
-    let _ = prefs.set("theme", &s.theme.to_u8());
+    put("settings", json(&settings));
+    put("theme", json(&s.theme.to_u8()));
     let custom = s.custom.clamped();
-    let _ = prefs.set("custom_accent", &custom.accent_hex());
-    let _ = prefs.set("custom_dark", &custom.dark);
-    let _ = prefs.set("surface_tint", &custom.surface_tint);
-    let _ = prefs.set("panel_opacity", &custom.panel_opacity);
-    let _ = prefs.set("blur_radius", &custom.blur_radius);
-    let _ = prefs.set("backdrop", &custom.backdrop.as_str());
-    let _ = prefs.set("corners", &custom.corners.as_str());
-    let _ = prefs.set("fx_enabled", &custom.fx_enabled);
-    let _ = prefs.set("fx_frosted", &custom.fx_frosted);
-    let _ = prefs.set("fx_shadows", &custom.fx_shadows);
-    let _ = prefs.set("fx_borders", &custom.fx_borders);
-    let _ = prefs.set("window_size", &s.window_settled);
-    let _ = prefs.set("favorites", &s.favorites);
-    let _ = prefs.set("recent", &s.recent);
-    let _ = prefs.set("pinned", &s.pinned);
-    let _ = prefs.set("menu_hidden", &s.menu_hidden);
-    let _ = prefs.set("menu_shown", &s.menu_shown);
-    let _ = prefs.set("shell_menu", &s.shell_menu);
-    let _ = prefs.set("hidden_places", &s.hidden_places);
-    let _ = prefs.set("update_check_startup", &s.update_check_startup);
-    let _ = prefs.set("prompt_default_manager", &s.prompt_default_manager);
-    let _ = prefs.set("show_protected", &s.show_protected);
-    let _ = prefs.set("show_extensions", &s.show_extensions);
-    let _ = prefs.set("col_w", &s.col_w);
-    let _ = prefs.set("rail_w", &s.rail_w);
-    // Lyre-only "Open with" defaults, which older builds kept per extension on
-    // Windows, are gone: the system's own default wins.
-    let _ = prefs.remove("openwith_defaults");
-    cloud::save_accounts(&mut prefs, &s.cloud.accounts, &s.cloud.clients);
+    put("custom_accent", json(&custom.accent_hex()));
+    put("custom_dark", json(&custom.dark));
+    put("surface_tint", json(&custom.surface_tint));
+    put("panel_opacity", json(&custom.panel_opacity));
+    put("blur_radius", json(&custom.blur_radius));
+    put("backdrop", json(&custom.backdrop.as_str()));
+    put("corners", json(&custom.corners.as_str()));
+    put("fx_enabled", json(&custom.fx_enabled));
+    put("fx_frosted", json(&custom.fx_frosted));
+    put("fx_shadows", json(&custom.fx_shadows));
+    put("fx_borders", json(&custom.fx_borders));
+    put("window_size", json(&s.window_settled));
+    put("favorites", json(&s.favorites));
+    put("recent", json(&s.recent));
+    put("pinned", json(&s.pinned));
+    put("menu_hidden", json(&s.menu_hidden));
+    put("menu_shown", json(&s.menu_shown));
+    put("shell_menu", json(&s.shell_menu));
+    put("hidden_places", json(&s.hidden_places));
+    put("update_check_startup", json(&s.update_check_startup));
+    put("prompt_default_manager", json(&s.prompt_default_manager));
+    put("show_protected", json(&s.show_protected));
+    put("show_extensions", json(&s.show_extensions));
+    put("col_w", json(&s.col_w));
+    put("rail_w", json(&s.rail_w));
+    for (key, value) in cloud::accounts_prefs(&s.cloud.accounts, &s.cloud.clients) {
+        put(key, value);
+    }
 }
 
 /// A cheap fingerprint of everything persisted, so poll saves only on change.
@@ -3499,12 +3542,14 @@ fn init() -> App {
         shell_built_wanted: None,
         shell_built_at: None,
         shell_pending: None,
+        shell_run_after: None,
         shell_hold: None,
         shell_warmed: false,
         shell_error: None,
         shell_tx,
         shell_rx,
         prefs_sig: String::new(),
+        prefs_saved: RefCell::new((String::new(), std::collections::BTreeMap::new())),
         icon_cache: RefCell::new(HashMap::new()),
         icon_tx,
         icon_rx,
@@ -5618,7 +5663,7 @@ fn customize_target(s: &App) -> shellmenu::Target {
     let root = s.root.to_string_lossy().into_owned();
     match s.customize_tab {
         MenuScope::Items => shellmenu::Target {
-            paths: vec![s.customize_item.clone().unwrap_or(root)],
+            paths: vec![s.customize_item.as_deref().map_or(root, |item| cloudui::stand_in(s, item))],
             background: false,
         },
         MenuScope::Background => shellmenu::Target {
@@ -5626,6 +5671,30 @@ fn customize_target(s: &App) -> shellmenu::Target {
             background: true,
         },
     }
+}
+
+/// What Windows is asked for its menu for the items at `target`: their paths,
+/// or for one drive file a local file standing in for it. A drive folder, or
+/// several drive items, have none.
+fn item_shell_target(s: &App, target: usize) -> Option<shellmenu::Target> {
+    let paths = context_paths(s, target);
+    let paths = match paths.as_slice() {
+        [one] if cloud::is_cloud(one) => {
+            if context_is_dir(s, target) {
+                return None;
+            }
+            vec![cloudui::stand_in(s, one)]
+        }
+        _ if paths.iter().any(|p| cloud::is_cloud(p)) => return None,
+        _ => paths,
+    };
+    (!paths.is_empty()).then_some(shellmenu::Target { paths, background: false })
+}
+
+/// Whether the item at `target` is a folder.
+fn context_is_dir(s: &App, target: usize) -> bool {
+    let entry = if s.searching { s.search_hits.get(target).map(|h| &h.entry) } else { s.entries.get(target) };
+    entry.is_some_and(|e| e.is_dir)
 }
 
 /// The target of the open right-click menu, when it is one Windows has a menu
@@ -5636,11 +5705,7 @@ fn context_shell_target(s: &App) -> Option<shellmenu::Target> {
     }
     match &s.menu {
         Some(Menu::Context { scope: CtxScope::Item, target, .. }) => {
-            let paths = context_paths(s, *target);
-            (!paths.is_empty() && !paths.iter().any(|p| cloud::is_cloud(p))).then_some(shellmenu::Target {
-                paths,
-                background: false,
-            })
+            item_shell_target(s, *target)
         }
         Some(Menu::Context { scope: CtxScope::Background, .. }) if s.view == View::Files => {
             Some(shellmenu::Target {
@@ -5764,9 +5829,21 @@ fn drain_shell_menu(s: &mut App) -> bool {
                         s.shell_built = Some(built);
                         s.shell_built_wanted = wanted;
                         s.shell_built_at = Some(Instant::now());
+                        if let Some((path, id)) = s.shell_run_after.take() {
+                            let item = s.shell_built.as_ref().filter(|b| b.target.paths == [path.clone()]).and_then(|b| {
+                                b.items.iter().flat_map(shellmenu::Item::flatten).find(|i| i.id == id).cloned()
+                            });
+                            match item {
+                                Some(item) => run_shell_item(s, &item),
+                                None => s.notice = "That command is not offered for this file any more".into(),
+                            }
+                        }
                     }
                     Err(err) => {
                         s.shell_built = None;
+                        if s.shell_run_after.take().is_some() {
+                            s.notice = err.clone();
+                        }
                         s.shell_error = Some(err);
                     }
                 }
@@ -5780,6 +5857,25 @@ fn drain_shell_menu(s: &mut App) -> bool {
         }
     }
     changed
+}
+
+/// Run the item `id` of Windows' menu for the file at `path`: the menu is
+/// read for it first, and the item runs when it lands (`drain_shell_menu`).
+pub(crate) fn run_shell_item_on(s: &mut App, path: &str, id: &str) {
+    let target = shellmenu::Target { paths: vec![path.to_string()], background: false };
+    let wanted = Some(vec![id.to_string()]);
+    s.shell_pending = Some((target.clone(), wanted.clone()));
+    s.shell_run_after = Some((path.to_string(), id.to_string()));
+    let tx = s.shell_tx.clone();
+    let waker = s.waker.clone();
+    let asked = (target.clone(), wanted.clone());
+    shellmenu::build(target, wanted, move |answer| {
+        if tx.send(ShellMsg::Built(asked.0, asked.1, answer)).is_ok()
+            && let Some(wake) = waker
+        {
+            wake();
+        }
+    });
 }
 
 /// Run one item of Windows' menu on the shell thread.
@@ -5801,11 +5897,11 @@ fn run_shell_item(s: &mut App, item: &shellmenu::Item) {
 
 /// The items from Windows' menu the person has turned on, as rows under a
 /// separator. Empty while the menu is still being read, or when none is on.
-fn shell_menu_rows(s: &App, p: Paint, target: &shellmenu::Target) -> (Vec<El>, f32) {
+fn shell_menu_rows(s: &App, p: Paint, target: &shellmenu::Target, cloud_file: Option<&str>) -> (Vec<El>, f32) {
     let mut rows = Vec::new();
     let mut h = 0.0;
     if let Some(built) = s.shell_built.as_ref().filter(|built| built.target == *target) {
-        push_shell_rows(s, p, &built.items, &mut rows, &mut h);
+        push_shell_rows(s, p, &built.items, cloud_file, &mut rows, &mut h);
     }
     if rows.is_empty() {
         return (rows, h);
@@ -5838,8 +5934,21 @@ fn context_paths(s: &App, target: usize) -> Vec<String> {
 
 /// Append Windows' menu items that are on, a submenu as a heading over the
 /// items under it.
-fn push_shell_rows(s: &App, p: Paint, items: &[shellmenu::Item], rows: &mut Vec<El>, h: &mut f32) {
+fn push_shell_rows(
+    s: &App,
+    p: Paint,
+    items: &[shellmenu::Item],
+    cloud_file: Option<&str>,
+    rows: &mut Vec<El>,
+    h: &mut f32,
+) {
     for item in items {
+        // For a drive file Windows works on its kept copy, so what would act
+        // on the copy as a file of this computer (delete it, rename it, show
+        // where it is) is left out; what works on its contents stays.
+        if cloud_file.is_some() && !shellmenu::fits_a_copy(&item.id) {
+            continue;
+        }
         if item.children.is_empty() {
             if !item_shown(s, &item.id, false) {
                 continue;
@@ -5847,7 +5956,13 @@ fn push_shell_rows(s: &App, p: Paint, items: &[shellmenu::Item], rows: &mut Vec<
             let mut row = menu_item(p, &item.label, None, None, !item.enabled);
             if item.enabled {
                 let picked = item.clone();
-                row = row.on_press(move |s: &mut App| run_shell_item(s, &picked));
+                row = match cloud_file {
+                    Some(file) => {
+                        let (file, id) = (file.to_string(), item.id.clone());
+                        row.on_press(move |s: &mut App| cloudui::open_file_then(s, &file, cloudui::Then::Shell(id.clone())))
+                    }
+                    None => row.on_press(move |s: &mut App| run_shell_item(s, &picked)),
+                };
             }
             rows.push(row);
             *h += MENU_ROW_H;
@@ -5862,7 +5977,7 @@ fn push_shell_rows(s: &App, p: Paint, items: &[shellmenu::Item], rows: &mut Vec<
             }
             rows.push(menu_heading(p, &item.label));
             *h += 24.0;
-            push_shell_rows(s, p, &item.children, rows, h);
+            push_shell_rows(s, p, &item.children, cloud_file, rows, h);
         }
     }
 }
@@ -6328,7 +6443,7 @@ fn menu_overlay(s: &App, p: Paint) -> El {
                             rows.push(menu_item(p, "Open in new tab", None, None, true));
                             h += MENU_ROW_H;
                         }
-                    } else if !remote && menu_visible(s, "open-with") {
+                    } else if menu_visible(s, "open-with") {
                         // A cascade, as Explorer's: hovering the row lists the
                         // apps beside the menu (see `openwith_overlay`).
                         let menu_at = (ax, ay);
@@ -6440,12 +6555,9 @@ fn menu_overlay(s: &App, p: Paint) -> El {
                             h += MENU_ROW_H;
                         }
                     }
-                    if !remote {
-                        let shell_target = shellmenu::Target {
-                            paths: context_paths(s, target),
-                            background: false,
-                        };
-                        let (shell_rows, shell_h) = shell_menu_rows(s, p, &shell_target);
+                    if let Some(shell_target) = item_shell_target(s, target) {
+                        let cloud_file = remote.then(|| path.clone());
+                        let (shell_rows, shell_h) = shell_menu_rows(s, p, &shell_target, cloud_file.as_deref());
                         rows.extend(shell_rows);
                         h += shell_h;
                     }
@@ -6574,7 +6686,7 @@ fn menu_overlay(s: &App, p: Paint) -> El {
                             paths: vec![root.clone()],
                             background: true,
                         };
-                        let (shell_rows, shell_h) = shell_menu_rows(s, p, &shell_target);
+                        let (shell_rows, shell_h) = shell_menu_rows(s, p, &shell_target, None);
                         rows.extend(shell_rows);
                         h += shell_h;
                     }
@@ -6695,6 +6807,10 @@ fn menu_overlay(s: &App, p: Paint) -> El {
                         }),
                     );
                     h += MENU_ROW_H;
+                    // A pinned drive keeps the drive's own cache item.
+                    if let Some(loc) = cloud::Loc::parse(&path).filter(|l| l.is_root()) {
+                        cloudui::cache_menu_item(s, p, &loc.account, &mut rows, &mut h);
+                    }
                 }
                 CtxScope::Cloud => cloudui::drive_menu(s, p, target, &mut rows, &mut h),
                 CtxScope::Volume => {
@@ -8910,6 +9026,9 @@ fn pinned_item(s: &App, p: Paint, owner: Option<usize>, pi: usize, path: &str) -
         item = item.border(p.hair, p.sel_line);
     }
     item.on_press(move |s: &mut App| {
+        if cloud::is_cloud(&open) {
+            return cloudui::open_saved(s, &open);
+        }
         go(s, PathBuf::from(&open));
     })
     .on_secondary_press(move |s: &mut App, at: rune::PointerPress, _tx: &mut Tx| {
@@ -11554,8 +11673,10 @@ fn ask_open_with(s: &mut App, path: String) {
     let (tx, rx) = std::sync::mpsc::channel();
     s.openwith_rx = Some(rx);
     let waker = s.waker.clone();
+    // A drive file is asked about through a local file of the same type.
+    let listed = cloudui::stand_in(s, &path);
     std::thread::spawn(move || {
-        let answer = openwith::open_with(&path);
+        let answer = openwith::open_with(&listed);
         if tx.send((path, answer)).is_ok()
             && let Some(wake) = waker
         {
@@ -11639,6 +11760,15 @@ fn drain_openwith(s: &mut App) -> bool {
 /// and invoked in an apartment of its own, which can take a moment, and a
 /// failure comes back as a notice.
 fn launch_with(s: &mut App, path: &str, app_id: &str) {
+    // A drive file goes to the app as its kept copy, fetched first.
+    if cloud::is_cloud(path) {
+        return cloudui::open_file_then(s, path, cloudui::Then::App(app_id.to_string()));
+    }
+    launch_local_with(s, path, app_id);
+}
+
+/// `launch_with` for a file on this computer.
+pub(crate) fn launch_local_with(s: &mut App, path: &str, app_id: &str) {
     let (path, app_id) = (path.to_string(), app_id.to_string());
     let tx = s.shell_tx.clone();
     let waker = s.waker.clone();
@@ -11657,6 +11787,9 @@ fn launch_with(s: &mut App, path: &str, app_id: &str) {
 fn choose_another_app(s: &mut App, path: String, name: String) {
     s.menu = None;
     if cfg!(target_os = "windows") {
+        if cloud::is_cloud(&path) {
+            return cloudui::open_file_then(s, &path, cloudui::Then::Picker);
+        }
         if let Err(e) = shell::open_with_picker(&path) {
             s.notice = e;
         }
@@ -11665,12 +11798,17 @@ fn choose_another_app(s: &mut App, path: String, name: String) {
     }
 }
 
+/// Windows' own app picker for a file on this computer.
+pub(crate) fn pick_app_for_local(path: &str) -> Result<(), String> {
+    shell::open_with_picker(path)
+}
+
 /// Open the file in one chosen application, optionally making it the default
 /// for this file's type first.
 fn apply_open_with(s: &mut App, path: &str, app_id: &str, remember: bool) {
     record_recent(s, path);
     if remember {
-        if let Err(err) = openwith::set_default_app(path, app_id) {
+        if let Err(err) = openwith::set_default_app(&cloudui::stand_in(s, path), app_id) {
             s.notice = err;
         } else {
             s.notice = "Default application set".into();
@@ -12822,11 +12960,12 @@ fn quick_access_content(s: &App, p: Paint) -> El {
             false,
         ));
         for (fi, fav) in s.favorites.iter().enumerate() {
-            let name = path_name(fav);
-            let parent = Path::new(fav)
-                .parent()
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_default();
+            let (name, parent) = if cloud::is_cloud(fav) {
+                (cloudui::display_name(s, fav), cloudui::display_parent(s, fav))
+            } else {
+                let parent = Path::new(fav).parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+                (path_name(fav), parent)
+            };
             let is_dir = Path::new(fav).is_dir();
             let open = fav.clone();
             table = table.child(
@@ -12851,6 +12990,9 @@ fn quick_access_content(s: &App, p: Paint) -> El {
                             .child(text(parent.as_str()).font(CAPTION).color(p.tertiary).truncate()),
                     )
                     .on_press(move |s: &mut App| {
+                        if cloud::is_cloud(&open) {
+                            return cloudui::open_saved(s, &open);
+                        }
                         if is_dir {
                             go(s, PathBuf::from(&open));
                         }
@@ -14250,6 +14392,33 @@ mod customize_tests {
         let _ = prefs.remove("menu_shown");
     }
 
+    /// Two windows share one store: one changing its menu and the other
+    /// changing something else must not put the old menu back.
+    #[test]
+    fn a_second_window_saving_keeps_the_first_windows_menu() {
+        let store = format!("lyre-rune-two-windows-test-{}", std::process::id());
+        let mut first = init();
+        let mut second = init();
+        first.menu_shown = vec!["shell|v:cmd".into()];
+        second.menu_shown = vec!["shell|v:cmd".into()];
+        persist_to(&first, &store);
+        load_prefs_from(&mut first, &store);
+        load_prefs_from(&mut second, &store);
+
+        first.menu_shown.push("shell|t:scan with bitdefender".into());
+        persist_to(&first, &store);
+        second.recent.insert(0, "elsewhere.txt".into());
+        persist_to(&second, &store);
+
+        let mut back = init();
+        load_prefs_from(&mut back, &store);
+        assert_eq!(back.menu_shown, first.menu_shown, "the first window's menu stays");
+        assert_eq!(back.recent.first().map(String::as_str), Some("elsewhere.txt"), "the second window's change lands");
+        if let Some(p) = rune::prefs::Prefs::open(&store).path() {
+            let _ = std::fs::remove_dir_all(p.parent().unwrap_or(p));
+        }
+    }
+
     /// Someone who had allowed an extension under the old per-extension switch
     /// keeps third-party items without being asked again.
     #[test]
@@ -14512,12 +14681,12 @@ mod menu_custom_tests {
         let p = paint(&s, 1.0);
         let mut rows = Vec::new();
         let mut h = 0.0;
-        push_shell_rows(&s, p, &items, &mut rows, &mut h);
+        push_shell_rows(&s, p, &items, None, &mut rows, &mut h);
         assert!(rows.is_empty());
 
         s.menu_shown.push("shell|t:scan with bitdefender".into());
         s.menu_shown.push("shell|t:7-zip > crc sha > crc-32".into());
-        push_shell_rows(&s, p, &items, &mut rows, &mut h);
+        push_shell_rows(&s, p, &items, None, &mut rows, &mut h);
         // Scan, the 7-Zip heading, the CRC SHA heading, CRC-32.
         assert_eq!(rows.len(), 4);
     }

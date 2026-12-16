@@ -5,6 +5,7 @@
 //! the window only ever sees the answers, through `CloudMsg`.
 
 pub mod oauth;
+pub mod cache;
 pub mod ops;
 #[cfg(test)]
 pub mod davtest;
@@ -431,10 +432,13 @@ pub fn load_accounts(prefs: &rune::prefs::Prefs) -> (Vec<Account>, Vec<SavedClie
     (accounts.into_iter().filter(|a| a.provider != Provider::Memory).collect(), clients)
 }
 
-pub fn save_accounts(prefs: &mut rune::prefs::Prefs, accounts: &[Account], clients: &[SavedClient]) {
+/// The settings the drive list is saved as, by key. Test drives are never kept.
+pub fn accounts_prefs(accounts: &[Account], clients: &[SavedClient]) -> [(&'static str, serde_json::Value); 2] {
     let kept: Vec<&Account> = accounts.iter().filter(|a| a.provider != Provider::Memory).collect();
-    let _ = prefs.set(PREFS_ACCOUNTS, &kept);
-    let _ = prefs.set(PREFS_CLIENTS, &clients);
+    [
+        (PREFS_ACCOUNTS, serde_json::to_value(kept).unwrap_or_default()),
+        (PREFS_CLIENTS, serde_json::to_value(clients).unwrap_or_default()),
+    ]
 }
 
 // ---------------------------------------------------------------- operator ----
@@ -663,6 +667,8 @@ pub enum CloudMsg {
     Added { result: Result<Added, String> },
     /// A cloud job's progress and outcome.
     Op(ops::OpMsg),
+    /// Whether a saved drive path is a folder, for the rail and favorites.
+    Kind { loc: Loc, is_dir: Result<bool, String> },
 }
 
 /// A drive that is ready to be saved, with what was learned connecting to it.
@@ -798,7 +804,9 @@ mod tests {
         let clients = vec![SavedClient { provider: Provider::GoogleDrive, client_id: "123.apps.googleusercontent.com".into() }];
         {
             let mut prefs = rune::prefs::Prefs::open(&id);
-            save_accounts(&mut prefs, &accounts, &clients);
+            for (key, value) in accounts_prefs(&accounts, &clients) {
+                prefs.set(key, &value).unwrap();
+            }
         }
         let prefs = rune::prefs::Prefs::open(&id);
         let (back, back_clients) = load_accounts(&prefs);

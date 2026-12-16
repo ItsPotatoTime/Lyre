@@ -139,6 +139,25 @@ const WINDOWS_VERBS: &[&str] = &[
     "opendevicesandprinters",
 ];
 
+/// Verbs that act on a file as an item of this computer, not on its
+/// contents. Run on the local copy of a drive file they would delete, rename
+/// or point at that copy, so a drive file's menu leaves them out.
+const ITEM_VERBS: &[&str] = &[
+    "open", "opennewwindow", "opennewtab", "opennewprocess", "openinnewwindow", "explore", "openas", "cut", "copy",
+    "paste", "pastelink", "delete", "rename", "properties", "link", "pintohome", "unpinfromhome", "pintostartscreen",
+    "copyaspath", "runas", "runasuser", "find", "mount", "eject", "format", "extract", "removeproperties", "undelete",
+    "opencontaining", "cmd", "powershell", "opendevicesandprinters", "install",
+];
+
+/// Whether an item of Windows' menu, by id, still makes sense run on the local
+/// copy of a drive file: one that works on the file's contents.
+pub fn fits_a_copy(id: &str) -> bool {
+    match id.strip_prefix("shell|v:") {
+        Some(verb) => !ITEM_VERBS.contains(&verb),
+        None => true,
+    }
+}
+
 /// A menu label as people read it: no `&` access marks, no tab-separated
 /// shortcut hint. `&&` stays a literal ampersand.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]

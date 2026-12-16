@@ -18,7 +18,7 @@ then an error with **Try again**; the window never waits on the network.
 | OneDrive | Browser, with your own app registration | Personal and work accounts |
 | Dropbox | Browser, with your own app | |
 | WebDAV / Nextcloud | Server address, user name, app password | ownCloud and any WebDAV server too |
-| Seafile | Server address, email, password, library | |
+| Seafile | Server address, email, password | Every library of the account (see below) |
 | S3-compatible | Endpoint, region, bucket, access keys | Amazon S3, Backblaze B2, MinIO, Wasabi, R2 |
 | SFTP | Server, user name, key file | Linux and macOS only (see below) |
 
@@ -191,6 +191,32 @@ What this protects, and what it cannot:
 Use an app password rather than the account's own: in Nextcloud it is under
 Settings > Security > Devices & sessions. The server address is the WebDAV root,
 for Nextcloud `https://<server>/remote.php/dav/files/<user>`.
+
+## Seafile
+
+A Seafile drive is the whole account. Sign in with the server address, your
+email and your password. Lyre exchanges the password for a sign-in token at
+once and keeps only the token, never the password. Accounts with two-factor sign-in
+cannot be linked yet.
+
+The drive opens to every library you can reach: your own, those shared with
+you (marked with a share arrow) and your groups' (marked with two people).
+Open a library and it works like any folder: copy, move, open, save back,
+pins and favorites. Files and folders live inside libraries, so the drive's
+root only lists them; libraries themselves are created, renamed and removed in
+Seafile. Two libraries with the same name both show, numbered, but only the
+first opens until one is renamed in Seafile.
+
+An encrypted library shows a padlock. Opening it asks for its password once;
+tick **Remember it** to keep the password in the system keychain so it opens
+by itself next time. Seafile decrypts the library on the server for your
+sign-in, as its web app does.
+
+Right-click a library for its **Sync mode**. Every library is **Cloud only**
+for now: files stay on the server and are downloaded when opened, as above.
+**Sync to a folder on this PC** is coming.
+
+Drives linked to a single library before this keep working as they are.
 
 ## Deleting
 

@@ -44,7 +44,7 @@ impl Dav {
                     }
                     let Ok(stream) = stream else { continue };
                     let (root, stop, gets) = (root.clone(), stop.clone(), gets.clone());
-                    std::thread::spawn(move || serve(stream, &root, &stop, &gets));
+                    std::thread::spawn(move || serve(stream, &stop, &gets, &|req| respond(req, &root)));
                 }
             })
         };
@@ -68,21 +68,23 @@ impl Drop for Dav {
     }
 }
 
-struct Request {
-    method: String,
-    path: String,
-    headers: Vec<(String, String)>,
-    body: Vec<u8>,
+pub struct Request {
+    pub method: String,
+    pub path: String,
+    /// What follows the `?`, undecoded.
+    pub query: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
 }
 
 impl Request {
-    fn header(&self, name: &str) -> Option<&str> {
+    pub fn header(&self, name: &str) -> Option<&str> {
         self.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
     }
 }
 
 /// Answer requests on one connection until the client closes it.
-fn serve(stream: TcpStream, root: &Path, stop: &AtomicBool, gets: &AtomicUsize) {
+pub fn serve(stream: TcpStream, stop: &AtomicBool, gets: &AtomicUsize, handler: &dyn Fn(&Request) -> Reply) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
     let Ok(mut out) = stream.try_clone() else { return };
     let mut reader = BufReader::new(stream);
@@ -95,7 +97,7 @@ fn serve(stream: TcpStream, root: &Path, stop: &AtomicBool, gets: &AtomicUsize) 
         if req.method == "GET" {
             gets.fetch_add(1, Ordering::Relaxed);
         }
-        let (status, headers, body) = respond(&req, root);
+        let (status, headers, body) = handler(&req);
         let head_only = req.method == "HEAD";
         let mut text = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\n", body.len());
         for (k, v) in headers {
@@ -152,13 +154,13 @@ fn read_request(reader: &mut BufReader<TcpStream>, out: &mut TcpStream) -> Optio
         body.resize(n, 0);
         reader.read_exact(&mut body).ok()?;
     }
-    let path = target.split('?').next().unwrap_or("/").to_string();
-    Some(Request { method, path, headers, body })
+    let (path, query) = target.split_once('?').unwrap_or((&target, ""));
+    Some(Request { method, path: path.to_string(), query: query.to_string(), headers, body })
 }
 
-type Reply = (&'static str, Vec<(String, String)>, Vec<u8>);
+pub type Reply = (&'static str, Vec<(String, String)>, Vec<u8>);
 
-fn status(s: &'static str) -> Reply {
+pub fn status(s: &'static str) -> Reply {
     (s, Vec::new(), Vec::new())
 }
 
@@ -313,7 +315,7 @@ fn copy_all(from: &Path, to: &Path) -> std::io::Result<()> {
     }
 }
 
-fn decode(s: &str) -> Option<String> {
+pub fn decode(s: &str) -> Option<String> {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -328,6 +330,11 @@ fn decode(s: &str) -> Option<String> {
         }
     }
     String::from_utf8(out).ok()
+}
+
+/// A path with each segment encoded.
+pub fn encode_path(p: &str) -> String {
+    p.split('/').map(encode).collect::<Vec<_>>().join("/")
 }
 
 fn encode(s: &str) -> String {

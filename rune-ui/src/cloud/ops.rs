@@ -56,8 +56,25 @@ impl Ctx {
         self.accounts.iter().find(|a| a.id == id).ok_or_else(|| "That drive is no longer linked.".to_string())
     }
 
-    fn op(&self, id: &str) -> Result<opendal::blocking::Operator, String> {
-        super::operator(self.account(id)?, self.secrets.as_ref(), &self.clients)
+    /// The operator that serves a location, and the location as it sees it.
+    fn at(&self, loc: &Loc) -> Result<(opendal::blocking::Operator, Loc), String> {
+        super::resolve(self.account(&loc.account)?, self.secrets.as_ref(), &self.clients, loc)
+    }
+
+    /// Whether two locations are served by one operator, so one can be renamed
+    /// or copied onto the other on the server.
+    fn same_store(&self, a: &Loc, b: &Loc) -> bool {
+        a.account == b.account
+            && self.account(&a.account).is_ok_and(|acc| {
+                !super::seafile::is_account_drive(acc) || super::seafile::library_of(a) == super::seafile::library_of(b)
+            })
+    }
+
+    /// Whether a location is a Seafile library itself, which only Seafile changes.
+    fn is_library(&self, loc: &Loc) -> bool {
+        !loc.path.is_empty()
+            && !loc.path.contains('/')
+            && self.account(&loc.account).is_ok_and(super::seafile::is_account_drive)
     }
 }
 
@@ -173,7 +190,10 @@ impl Work {
             End::Local(p) => Ok(p.is_dir()),
             End::Cloud(l) if l.is_root() => Ok(true),
             End::Cloud(l) => {
-                let op = self.ctx.op(&l.account)?;
+                let (op, l) = self.ctx.at(l)?;
+                if l.is_root() {
+                    return Ok(true);
+                }
                 // Only "not found" means "not this kind": any other failure, a
                 // server that does not answer most of all, ends the job at once.
                 match op.stat(&l.dir_path()) {
@@ -201,7 +221,10 @@ impl Work {
         match end {
             End::Local(p) => Ok(p.exists()),
             End::Cloud(l) => {
-                let op = self.ctx.op(&l.account)?;
+                let (op, l) = self.ctx.at(l)?;
+                if l.is_root() {
+                    return Ok(true);
+                }
                 Ok(op.exists(&l.path).map_err(describe)? || op.exists(&l.dir_path()).map_err(describe)?)
             }
         }
@@ -229,6 +252,7 @@ impl Work {
 
     fn transfer(&mut self, sources: Vec<End>, target: End, mv: bool) -> Result<usize, String> {
         if let End::Cloud(t) = &target {
+            self.ctx.at(t)?;
             self.touch(Some(t.clone()));
         }
         self.total = sources.len();
@@ -246,6 +270,12 @@ impl Work {
                 && !s.path.is_empty()
             {
                 return Err(format!("{name} cannot go inside itself."));
+            }
+            if let End::Cloud(s) = &src
+                && mv
+                && self.ctx.is_library(s)
+            {
+                return Err(super::seafile::LIBRARY_ITSELF.into());
             }
             let dst = self.free_name(&target, &name)?;
             if let End::Cloud(s) = &src
@@ -278,10 +308,11 @@ impl Work {
     /// A move within one drive is a rename on the server when it offers one.
     fn move_in_place(&mut self, src: &End, dst: &End) -> Result<bool, String> {
         let (End::Cloud(s), End::Cloud(d)) = (src, dst) else { return Ok(false) };
-        if s.account != d.account {
+        if !self.ctx.same_store(s, d) {
             return Ok(false);
         }
-        let op = self.ctx.op(&s.account)?;
+        let (op, s) = self.ctx.at(s)?;
+        let (_, d) = self.ctx.at(d)?;
         if !op.info().capability().rename() {
             return Ok(false);
         }
@@ -307,9 +338,10 @@ impl Work {
         }
         // Server-side copy within one drive moves no bytes through this machine.
         if let (End::Cloud(s), End::Cloud(d)) = (src, dst)
-            && s.account == d.account
+            && self.ctx.same_store(s, d)
         {
-            let op = self.ctx.op(&s.account)?;
+            let (op, s) = self.ctx.at(s)?;
+            let (_, d) = self.ctx.at(d)?;
             if op.info().capability().copy() {
                 op.copy(&s.path, &d.path).map_err(describe)?;
                 return Ok(());
@@ -328,8 +360,8 @@ impl Work {
                 Ok(out)
             }
             End::Cloud(l) => {
-                let op = self.ctx.op(&l.account)?;
-                Ok(super::list(&op, l)?.into_iter().map(|i| End::Cloud(l.join(&i.name))).collect())
+                let (op, inner) = self.ctx.at(l)?;
+                Ok(super::list(&op, &inner)?.into_iter().map(|i| End::Cloud(l.join(&i.name))).collect())
             }
         }
     }
@@ -337,7 +369,10 @@ impl Work {
     fn make_dir(&self, dst: &End) -> Result<(), String> {
         match dst {
             End::Local(p) => std::fs::create_dir_all(p).map_err(|e| e.to_string()),
-            End::Cloud(l) => self.ctx.op(&l.account)?.create_dir(&l.dir_path()).map_err(describe),
+            End::Cloud(l) => {
+                let (op, l) = self.ctx.at(l)?;
+                op.create_dir(&l.dir_path()).map_err(describe)
+            }
         }
     }
 
@@ -352,7 +387,7 @@ impl Work {
                 (Box::new(f), size)
             }
             End::Cloud(l) => {
-                let op = self.ctx.op(&l.account)?;
+                let (op, l) = self.ctx.at(l)?;
                 let meta = op.stat(&l.path).map_err(describe)?;
                 if super::is_google_native(meta.content_type()) {
                     return Err(format!("{name} is a Google document with no file to copy. Open it in the browser instead."));
@@ -370,7 +405,7 @@ impl Work {
                 Box::new(LocalWrite(std::fs::File::create(p).map_err(|e| format!("{name}: {e}"))?))
             }
             End::Cloud(l) => {
-                let op = self.ctx.op(&l.account)?;
+                let (op, l) = self.ctx.at(l)?;
                 Box::new(CloudWrite(op.writer(&l.path).map_err(describe)?.into_std_write()))
             }
         };
@@ -405,7 +440,7 @@ impl Work {
                 let _ = std::fs::remove_file(p);
             }
             End::Cloud(l) => {
-                if let Ok(op) = self.ctx.op(&l.account) {
+                if let Ok((op, l)) = self.ctx.at(l) {
                     let _ = op.delete(&l.path);
                 }
             }
@@ -416,8 +451,8 @@ impl Work {
         match end {
             End::Local(p) if p.is_dir() => std::fs::remove_dir_all(p).map_err(|e| e.to_string()),
             End::Local(p) => std::fs::remove_file(p).map_err(|e| e.to_string()),
-            End::Cloud(l) => {
-                let op = self.ctx.op(&l.account)?;
+            End::Cloud(outer) => {
+                let (op, l) = self.ctx.at(outer)?;
                 if self.is_dir(end)? {
                     let recursive = opendal::options::DeleteOptions { recursive: true, ..Default::default() };
                     match op.delete_options(&l.dir_path(), recursive) {
@@ -445,6 +480,9 @@ impl Work {
             if loc.is_root() {
                 return Err("A drive's root cannot be deleted.".into());
             }
+            if self.ctx.is_library(&loc) {
+                return Err(super::seafile::LIBRARY_ITSELF.into());
+            }
             self.touch(loc.parent());
             self.remove(&End::Cloud(loc.clone()))?;
             self.cache_moved(&loc, None);
@@ -460,6 +498,9 @@ impl Work {
             return Err("That name cannot be used.".into());
         }
         let parent = from.parent().ok_or("A drive's root has no name to change.")?;
+        if self.ctx.is_library(&from) {
+            return Err(super::seafile::LIBRARY_ITSELF.into());
+        }
         let dst = parent.join(to);
         self.touch(Some(parent));
         if self.exists(&End::Cloud(dst.clone()))? {
@@ -478,6 +519,7 @@ impl Work {
         if name.is_empty() || name.contains(['/', '\\']) {
             return Err("That name cannot be used.".into());
         }
+        self.ctx.at(&parent)?;
         self.touch(Some(parent.clone()));
         let End::Cloud(dst) = self.free_name(&End::Cloud(parent), name)? else { unreachable!() };
         self.make_dir(&End::Cloud(dst))?;
@@ -495,15 +537,25 @@ impl Work {
         let entry = index.files.get(&loc.path).cloned();
         let have = entry.is_some() && to.is_file();
         let edited = have && index.edited(&root, loc);
-        let op = self.ctx.op(&loc.account)?;
-        let now = match op.stat(&loc.path) {
+        let offline = |w: &mut Self| {
+            w.note = Some(format!(
+                "The drive did not answer, so this is the copy of {} from last time. It may be out of date.",
+                loc.name()
+            ));
+        };
+        let (op, inner) = match self.ctx.at(loc) {
+            Ok(found) => found,
+            Err(e) if have && e != super::seafile::LOCKED && e != super::SIGNED_OUT => {
+                offline(self);
+                return Ok(to);
+            }
+            Err(e) => return Err(e),
+        };
+        let now = match op.stat(&inner.path) {
             Ok(meta) => cache::Version::of(&meta),
             // Offline: the copy from last time is better than nothing.
             Err(e) if e.kind() != opendal::ErrorKind::NotFound && have => {
-                self.note = Some(format!(
-                    "The drive did not answer, so this is the copy of {} from last time. It may be out of date.",
-                    loc.name()
-                ));
+                offline(self);
                 return Ok(to);
             }
             Err(e) => return Err(describe(e)),
@@ -573,8 +625,8 @@ impl Work {
     fn put_back(&mut self, from: &Path, to: &Loc, index: &mut cache::Index) -> Result<(), String> {
         self.touch(to.parent());
         self.stream(&End::Local(from.to_path_buf()), &End::Cloud(to.clone()))?;
-        let op = self.ctx.op(&to.account)?;
-        let remote = op.stat(&to.path).map(|m| cache::Version::of(&m)).map_err(describe)?;
+        let (op, inner) = self.ctx.at(to)?;
+        let remote = op.stat(&inner.path).map(|m| cache::Version::of(&m)).map_err(describe)?;
         let local = cache::local_state(from).unwrap_or_default();
         index.files.insert(to.path.clone(), cache::Entry { remote, local });
         cache::save(&self.ctx.cache, &to.account, index)
@@ -587,8 +639,8 @@ impl Work {
         let mut index = cache::load(&self.ctx.cache, &to.account);
         let known = from == cache::copy_path(&self.ctx.cache, &to);
         if let Some(entry) = index.files.get(&to.path).filter(|_| known).cloned() {
-            let op = self.ctx.op(&to.account)?;
-            if let Ok(meta) = op.stat(&to.path)
+            let (op, inner) = self.ctx.at(&to)?;
+            if let Ok(meta) = op.stat(&inner.path)
                 && !entry.remote.same(&cache::Version::of(&meta))
             {
                 let copy = self.keep_drive_version(&to)?;

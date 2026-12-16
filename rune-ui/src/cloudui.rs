@@ -49,6 +49,13 @@ pub(crate) struct CloudState {
     pub(crate) nickname: Option<(String, TextEdit)>,
     /// The drive waiting for a Disconnect confirmation.
     pub(crate) disconnect: Option<String>,
+    /// The password typed for a locked Seafile library, whether to keep it in
+    /// the keychain, and whether an unlock is on its way.
+    pub(crate) unlock: TextEdit,
+    pub(crate) unlock_remember: bool,
+    pub(crate) unlocking: bool,
+    /// Each Seafile library's sync mode, by its address; absent is Cloud only.
+    pub(crate) library_modes: std::collections::BTreeMap<String, String>,
     /// The drive waiting for a Clear cached files confirmation.
     pub(crate) clear_cache: Option<String>,
     /// Where opened files are kept (see `cloud::cache`).
@@ -89,6 +96,10 @@ impl CloudState {
             nickname: None,
             disconnect: None,
             clear_cache: None,
+            unlock: TextEdit::new(""),
+            unlock_remember: true,
+            unlocking: false,
+            library_modes: Default::default(),
             cache_root: ops::cache_root(),
             cache_sizes: RefCell::new(HashMap::new()),
             scratch: TextEdit::new(""),
@@ -318,7 +329,7 @@ pub(crate) fn crumbs(s: &App) -> Vec<(String, PathBuf)> {
 /// An item of a listing, as the file list draws it.
 fn entry_of(folder: &Loc, item: &cloud::Item) -> Entry {
     let kind = classify(&item.name, item.is_dir);
-    let native = google_kind(item.mime.as_deref());
+    let native = google_kind(item.mime.as_deref()).map(str::to_string).or_else(|| library_label(item.mime.as_deref()));
     Entry {
         name: item.name.clone(),
         path: folder.join(&item.name).to_uri(),
@@ -326,8 +337,8 @@ fn entry_of(folder: &Loc, item: &cloud::Item) -> Entry {
         size: item.size,
         modified: item.modified.map(format_time).unwrap_or_default(),
         modified_at: item.modified,
-        type_label: native.map(str::to_string).unwrap_or_else(|| kind_label(kind).to_string()),
-        kind: match native {
+        type_label: native.clone().unwrap_or_else(|| kind_label(kind).to_string()),
+        kind: match native.as_deref() {
             Some("Google Docs") => Kind::Document,
             Some("Google Sheets") => Kind::Sheet,
             Some("Google Slides") => Kind::Slides,
@@ -421,6 +432,18 @@ fn absorb(s: &mut App) -> bool {
                         t.last_speed_at = Instant::now();
                         t.last_speed_bytes = t.done_bytes;
                     }
+                }
+            }
+            CloudMsg::Unlocked { loc, result } => {
+                s.cloud.unlocking = false;
+                match result {
+                    Ok(()) => {
+                        s.cloud.unlock.text.clear();
+                        if current(s).as_ref() == Some(&loc) {
+                            begin_list(s, loc);
+                        }
+                    }
+                    Err(e) => s.notice = e,
                 }
             }
             CloudMsg::Kind { loc, is_dir } => match is_dir {
@@ -688,9 +711,17 @@ pub(crate) fn open_saved(s: &mut App, path: &str) {
     }
     let (clients, secrets, out) = (s.cloud.clients.clone(), s.cloud.secrets.clone(), sender(s));
     std::thread::spawn(move || {
-        let is_dir = cloud::operator(&account, secrets.as_ref(), &clients)
-            .and_then(|op| op.stat(&loc.path).or_else(|_| op.stat(&loc.dir_path())).map_err(cloud::describe))
-            .map(|meta| meta.is_dir());
+        let is_dir = match cloud::resolve(&account, secrets.as_ref(), &clients, &loc) {
+            // A library: a locked one opens to its password.
+            Ok((_, inner)) if inner.is_root() => Ok(true),
+            Err(e) if e == cloud::seafile::LOCKED => Ok(true),
+            Ok((op, inner)) => op
+                .stat(&inner.path)
+                .or_else(|_| op.stat(&inner.dir_path()))
+                .map_err(cloud::describe)
+                .map(|meta| meta.is_dir()),
+            Err(e) => Err(e),
+        };
         out.send(CloudMsg::Kind { loc, is_dir });
     });
 }
@@ -1479,15 +1510,17 @@ enum Field {
     ClientSecret,
     Nickname,
     Form(usize),
+    Unlock,
 }
 
 fn field_mut(s: &mut App, which: Field) -> &mut TextEdit {
-    let CloudState { add, scratch, .. } = &mut s.cloud;
+    let CloudState { add, scratch, unlock, .. } = &mut s.cloud;
     match (add.as_mut(), which) {
         (Some(flow), Field::ClientId) => &mut flow.client_id,
         (Some(flow), Field::ClientSecret) => &mut flow.client_secret,
         (Some(flow), Field::Nickname) => &mut flow.nickname,
         (Some(flow), Field::Form(i)) if i < flow.fields.len() => &mut flow.fields[i],
+        (_, Field::Unlock) => unlock,
         _ => scratch,
     }
 }
@@ -1669,8 +1702,14 @@ fn start_connect(s: &mut App) {
     std::thread::spawn(move || {
         let id = account.id.clone();
         let result = (|| {
-            for (key, value) in &secret_values {
-                secrets.set(&id, key, value)?;
+            if cloud::seafile::is_account_drive(&account) {
+                // The password buys a token and is not kept.
+                let password = secret_values.iter().find(|(k, _)| *k == "password").map(|(_, v)| v.as_str()).unwrap_or_default();
+                cloud::seafile::link(&account, secrets.as_ref(), password)?;
+            } else {
+                for (key, value) in &secret_values {
+                    secrets.set(&id, key, value)?;
+                }
             }
             let info = cloud::info(&account, secrets.as_ref(), &[])?;
             Ok(cloud::Added { account, info })
@@ -2284,6 +2323,7 @@ fn labelled_field(p: Paint, label: &str, edit: &TextEdit, which: Field, secret: 
             Field::Nickname => finish_add(s),
             Field::ClientId | Field::ClientSecret => start_sign_in(s, false),
             Field::Form(_) => start_connect(s),
+            Field::Unlock => start_unlock(s),
         });
     if secret {
         input = input.secure();
@@ -2514,6 +2554,9 @@ fn clear_cache_overlay(s: &App, p: Paint, id: &str) -> El {
 /// A remote folder: the file list once it has answered, a skeleton while it
 /// reads, or what went wrong with a way to try again.
 pub(crate) fn remote_content(s: &App, p: Paint) -> El {
+    if s.cloud.list_error.as_deref() == Some(cloud::seafile::LOCKED) {
+        return unlock_view(s, p);
+    }
     if let Some(e) = &s.cloud.list_error {
         return col()
             .key("remote-error")
@@ -2552,6 +2595,128 @@ pub(crate) fn remote_content(s: &App, p: Paint) -> El {
         return col().key("remote").grow(1.0).min_h(0.0).w_full().fill(content_fill(s, p.content)).child(rows);
     }
     files_list(s, p)
+}
+
+// ------------------------------------------------------- Seafile libraries ----
+
+/// The type a Seafile library is listed with: whose it is, and a lock.
+fn library_label(mime: Option<&str>) -> Option<String> {
+    let (kind, encrypted) = cloud::library_mark(mime)?;
+    let base = match kind {
+        cloud::seafile::Kind::Mine => "library",
+        cloud::seafile::Kind::Shared => "shared library",
+        cloud::seafile::Kind::Group => "group library",
+    };
+    let label = if encrypted { format!("Encrypted {base}") } else { base.to_string() };
+    let mut chars = label.chars();
+    Some(chars.next().map(|c| c.to_uppercase().collect::<String>() + chars.as_str()).unwrap_or_default())
+}
+
+/// The mark a library's folder carries: a lock, or whose it is when it is not
+/// the person's own.
+pub(crate) fn library_glyph(type_label: &str) -> Option<Ico> {
+    if !type_label.ends_with("ibrary") {
+        return None;
+    }
+    if type_label.starts_with("Encrypted") {
+        Some(Ico::Lock)
+    } else if type_label.contains("roup") {
+        Some(Ico::People)
+    } else if type_label.contains("hared") {
+        Some(Ico::ShareSmall)
+    } else {
+        None
+    }
+}
+
+/// Whether a path is a library at the root of a Seafile account drive.
+pub(crate) fn is_library(s: &App, path: &str) -> bool {
+    Loc::parse(path).is_some_and(|loc| {
+        !loc.path.is_empty()
+            && !loc.path.contains('/')
+            && s.cloud.account(&loc.account).is_some_and(cloud::seafile::is_account_drive)
+    })
+}
+
+/// The sync modes a library can have. Only Cloud only works today.
+pub(crate) const CLOUD_ONLY: &str = "cloud";
+
+/// A library's sync mode.
+pub(crate) fn library_mode<'a>(s: &'a App, path: &str) -> &'a str {
+    s.cloud.library_modes.get(path).map_or(CLOUD_ONLY, String::as_str)
+}
+
+/// "Sync mode" for a library's right-click menu: Cloud only, and the folder
+/// sync to come.
+pub(crate) fn library_menu(s: &App, p: Paint, path: &str, rows: &mut Vec<El>, h: &mut f32) {
+    rows.push(menu_heading(p, "Sync mode"));
+    *h += 24.0;
+    let on = library_mode(s, path) == CLOUD_ONLY;
+    let key = path.to_string();
+    rows.push(menu_item(p, "Cloud only", on.then_some(Ico::Check), None, false).on_press(move |s: &mut App| {
+        s.cloud.library_modes.insert(key.clone(), CLOUD_ONLY.into());
+        s.notice = "Files in this library stay on the server and download when opened".into();
+        s.menu = None;
+    }));
+    *h += MENU_ROW_H;
+    rows.push(menu_item(p, "Sync to a folder on this PC (coming soon)", None, None, true));
+    *h += MENU_ROW_H;
+}
+
+/// A locked library: its password, whether to remember it, and Unlock.
+fn unlock_view(s: &App, p: Paint) -> El {
+    let name = current(s).map(|l| l.path.split('/').next().unwrap_or("").to_string()).unwrap_or_default();
+    let remember = s.cloud.unlock_remember;
+    col()
+        .key("remote-locked")
+        .grow(1.0)
+        .w_full()
+        .fill(content_fill(s, p.content))
+        .center()
+        .gap(12.0)
+        .child(folder(56.0, "#ffd66b", "#f0b232", "#d89427", Some(Ico::Lock), p))
+        .child(text(format!("{name} is encrypted")).font(TILE_TEXT).color(p.text))
+        .child(
+            text("Enter the library's password to open it. Seafile decrypts it for this sign-in only.")
+                .font(UI_TEXT)
+                .color(p.secondary)
+                .w(400.0)
+                .wrap()
+                .align(Align::Center),
+        )
+        .child(el().w(320.0).child(labelled_field(p, "Library password", &s.cloud.unlock, Field::Unlock, true, "")))
+        .child(
+            row()
+                .key("unlock-remember")
+                .w(320.0)
+                .gap(8.0)
+                .items_center()
+                .on_press(|s: &mut App| s.cloud.unlock_remember = !s.cloud.unlock_remember)
+                .child(check_box(p, remember))
+                .child(text("Remember it in the system keychain").font(UI_TEXT).color(p.text)),
+        )
+        .child(if s.cloud.unlocking {
+            spinner(p, 24.0).key("unlock-spinner")
+        } else {
+            accent_button(p, "Unlock", None).key("unlock-go").on_press(start_unlock)
+        })
+}
+
+/// Unlock the library on screen with the typed password, on a worker.
+fn start_unlock(s: &mut App) {
+    let Some(loc) = current(s) else { return };
+    let Some(account) = s.cloud.account(&loc.account).cloned() else { return };
+    let password = s.cloud.unlock.text.clone();
+    if password.is_empty() || s.cloud.unlocking {
+        return;
+    }
+    s.cloud.unlocking = true;
+    let (secrets, out, remember) = (s.cloud.secrets.clone(), sender(s), s.cloud.unlock_remember);
+    let name = loc.path.split('/').next().unwrap_or("").to_string();
+    std::thread::spawn(move || {
+        let result = cloud::seafile::unlock_library(&account, secrets.as_ref(), &name, &password, remember);
+        out.send(CloudMsg::Unlocked { loc, result });
+    });
 }
 
 // ------------------------------------------------------------------ marks ----
@@ -2988,6 +3153,120 @@ mod tests {
         let mut names: Vec<String> = s.entries.iter().map(|e| e.name.clone()).collect();
         names.sort();
         names
+    }
+
+    /// A Seafile account is one drive: every library at its root, each opened,
+    /// copied into and saved back like a folder, an encrypted one unlocked
+    /// once, and only a token kept. Against a stand-in server, never a real one.
+    #[test]
+    fn a_seafile_account_shows_every_library() {
+        use cloud::seafiletest::{EMAIL, PASSWORD, Seafile};
+        let mut mine = Seafile::library("r1", "My Library", "repo");
+        mine.dirs.insert("Docs".into());
+        mine.files.insert("Docs/a.txt".into(), b"alpha".to_vec());
+        let mut vault = Seafile::library("r4", "Vault", "repo");
+        vault.password = Some("vault-pass".into());
+        vault.files.insert("secret.txt".into(), b"shh".to_vec());
+        let sf = Seafile::start(vec![
+            mine,
+            Seafile::library("r2", "Team", "srepo"),
+            Seafile::library("r3", "Group stuff", "grepo"),
+            vault,
+        ]);
+        let mut s = init_for_tests();
+        let _gone = Gone(s.cloud.cache_root.clone());
+
+        open_add(&mut s);
+        pick(&mut s, Provider::Seafile);
+        let flow = s.cloud.add.as_mut().unwrap();
+        assert_eq!(flow.fields.len(), 3, "server, email and password; no library");
+        flow.fields[0].text = sf.url.clone();
+        flow.fields[1].text = EMAIL.into();
+        flow.fields[2].text = PASSWORD.into();
+        start_connect(&mut s);
+        settle(&mut s, |s| s.cloud.add.as_ref().is_some_and(|f| f.step != AddStep::Connecting));
+        assert_eq!(s.cloud.add.as_ref().unwrap().step, AddStep::Name, "{:?}", s.cloud.add.as_ref().unwrap().error);
+        finish_add(&mut s);
+        let id = s.cloud.accounts.last().unwrap().id.clone();
+        // Only the token is kept: no password in the keychain or the settings.
+        assert!(s.cloud.secrets.get(&id, cloud::seafile::TOKEN).is_some());
+        assert_eq!(s.cloud.secrets.get(&id, "password"), None);
+        assert!(!s.cloud.accounts.last().unwrap().options.values().any(|v| v == PASSWORD));
+
+        assert_eq!(listed(&mut s, &id, ""), vec!["Group stuff", "My Library", "Team", "Vault"]);
+        let label = |s: &App, name: &str| s.entries.iter().find(|e| e.name == name).map(|e| e.type_label.clone()).unwrap();
+        assert_eq!(label(&s, "My Library"), "Library");
+        assert_eq!(label(&s, "Team"), "Shared library");
+        assert_eq!(label(&s, "Group stuff"), "Group library");
+        assert_eq!(label(&s, "Vault"), "Encrypted library");
+        assert!(matches!(library_glyph("Encrypted library"), Some(Ico::Lock)));
+        assert!(matches!(library_glyph("Group library"), Some(Ico::People)));
+        assert_eq!(listed(&mut s, &id, "My Library/Docs"), vec!["a.txt"]);
+
+        // Opened once, kept, saved back.
+        let a = at(&id, "My Library/Docs/a.txt").to_string_lossy().into_owned();
+        open_file(&mut s, &a);
+        finished(&mut s);
+        let copy = cloud::cache::copy_path(&s.cloud.cache_root, &Loc::parse(&a).unwrap());
+        assert_eq!(fs::read(&copy).unwrap(), b"alpha", "{}", s.notice);
+        let gets = sf.gets.load(Ordering::Relaxed);
+        open_file(&mut s, &a);
+        finished(&mut s);
+        assert_eq!(sf.gets.load(Ordering::Relaxed), gets, "the second open does not download");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(&copy, b"alpha, edited").unwrap();
+        s.cloud.opened_checked = Instant::now() - std::time::Duration::from_secs(3);
+        assert!(watch_opened(&mut s));
+        finished(&mut s);
+        assert_eq!(sf.file("r1", "Docs/a.txt").as_deref(), Some(&b"alpha, edited"[..]), "{}", s.notice);
+
+        // Folders inside a library; libraries themselves are Seafile's to change.
+        start_new_folder(&mut s, &at(&id, "My Library"), "Plans".into());
+        finished(&mut s);
+        assert!(sf.model.lock().unwrap().libraries[0].dirs.contains("Plans"), "{}", s.notice);
+        start_new_folder(&mut s, &at(&id, ""), "Loose".into());
+        assert_eq!(finished(&mut s), cloud::seafile::NO_LIBRARY);
+        start_delete(&mut s, vec![at(&id, "Team")]);
+        assert_eq!(finished(&mut s), cloud::seafile::LIBRARY_ITSELF);
+        // From one library to another.
+        start_transfer(&mut s, vec![at(&id, "My Library/Docs/a.txt")], false, at(&id, "Team"));
+        finished(&mut s);
+        assert_eq!(sf.file("r2", "a.txt").as_deref(), Some(&b"alpha, edited"[..]), "{}", s.notice);
+
+        // An encrypted library asks for its password, once.
+        go_remote(&mut s, Loc::parse(&at(&id, "Vault").to_string_lossy()).unwrap());
+        settle(&mut s, |s| s.cloud.listing.is_none());
+        assert_eq!(s.cloud.list_error.as_deref(), Some(cloud::seafile::LOCKED));
+        s.cloud.unlock.text = "wrong".into();
+        start_unlock(&mut s);
+        settle(&mut s, |s| !s.cloud.unlocking);
+        assert_eq!(s.notice, "That is not the library's password.");
+        s.cloud.unlock.text = "vault-pass".into();
+        s.cloud.unlock_remember = true;
+        start_unlock(&mut s);
+        settle(&mut s, |s| !s.cloud.unlocking && s.cloud.listing.is_none());
+        assert_eq!(s.cloud.list_error, None);
+        assert_eq!(s.entries.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), vec!["secret.txt"]);
+        assert!(s.cloud.secrets.get(&id, cloud::seafile::PASSWORDS).is_some_and(|j| j.contains("vault-pass")));
+        // Next time (a restart forgets the unlock) the kept password opens it.
+        cloud::seafile::forget(&id);
+        sf.model.lock().unwrap().libraries[3].unlocked = false;
+        assert_eq!(listed(&mut s, &id, "Vault"), vec!["secret.txt"]);
+
+        // Each library has a sync mode; today every one is Cloud only.
+        let team = at(&id, "Team").to_string_lossy().into_owned();
+        assert!(is_library(&s, &team) && !is_library(&s, &a));
+        assert_eq!(library_mode(&s, &team), CLOUD_ONLY);
+        // A pinned library opens like a pinned folder.
+        open_saved(&mut s, &team);
+        settle(&mut s, |s| current(s).is_some_and(|l| l.path == "Team") && s.cloud.listing.is_none());
+        assert_eq!(s.entries.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), vec!["a.txt"]);
+
+        // The password went to the server once, to sign in.
+        assert_eq!(sf.log().iter().filter(|l| l.starts_with("POST /api2/auth-token")).count(), 1);
+        disconnect(&mut s, &id);
+        assert_eq!(s.cloud.secrets.get(&id, cloud::seafile::TOKEN), None);
+        assert_eq!(s.cloud.secrets.get(&id, cloud::seafile::PASSWORDS), None);
     }
 
     /// A drive file offers what a local file does: Open with lists apps for

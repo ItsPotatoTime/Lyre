@@ -7,8 +7,11 @@
 pub mod oauth;
 pub mod cache;
 pub mod ops;
+pub mod seafile;
 #[cfg(test)]
 pub mod davtest;
+#[cfg(test)]
+pub mod seafiletest;
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -64,7 +67,7 @@ impl Provider {
             Provider::OneDrive => "Sign in with Microsoft",
             Provider::Dropbox => "Sign in with Dropbox",
             Provider::WebDav => "Nextcloud, ownCloud, any server",
-            Provider::Seafile => "A Seafile library",
+            Provider::Seafile => "A Seafile account and all its libraries",
             Provider::S3 => "S3, B2, MinIO, R2, Wasabi",
             Provider::Sftp => "Any server you reach over SSH",
             Provider::Memory => "Kept in memory",
@@ -122,8 +125,7 @@ impl Provider {
             Provider::Seafile => &[
                 Field { key: "endpoint", label: "Server address", hint: "https://seafile.example.com", secret: false },
                 Field { key: "username", label: "Email", hint: "", secret: false },
-                Field { key: "password", label: "Password", hint: "", secret: true },
-                Field { key: "repo_name", label: "Library", hint: "My Library", secret: false },
+                Field { key: "password", label: "Password", hint: "Lyre keeps only a sign-in token, not the password", secret: true },
             ],
             Provider::S3 => &[
                 Field { key: "endpoint", label: "Endpoint", hint: "https://s3.eu-central-1.amazonaws.com", secret: false },
@@ -359,7 +361,7 @@ pub trait Secrets: Send + Sync {
 const KEYCHAIN_SERVICE: &str = "Lyre cloud drives";
 
 /// Every field an account may have stored, so a disconnect removes them all.
-pub const SECRET_FIELDS: [&str; 4] = ["refresh_token", "password", "secret_access_key", "client_secret"];
+pub const SECRET_FIELDS: [&str; 6] = ["refresh_token", "password", "secret_access_key", "client_secret", seafile::TOKEN, seafile::PASSWORDS];
 
 pub struct Keychain;
 
@@ -505,6 +507,13 @@ pub fn build(provider: Provider, kv: Vec<(String, String)>) -> Result<opendal::b
     opendal::install_default();
     let _guard = RUNTIME.enter();
     let op = opendal::Operator::via_iter(provider.scheme(), kv).map_err(describe)?;
+    finish(op)
+}
+
+/// Add the timeout and retry layers and make the operator blocking.
+pub fn finish(op: opendal::Operator) -> Result<opendal::blocking::Operator, String> {
+    opendal::install_default();
+    let _guard = RUNTIME.enter();
     let op = op
         .layer(opendal::layers::TimeoutLayer::new().with_timeout(std::time::Duration::from_secs(60)))
         // Short waits: a drive that does not answer should say so in seconds,
@@ -534,8 +543,52 @@ pub fn operator(account: &Account, secrets: &dyn Secrets, clients: &[SavedClient
     Ok(op)
 }
 
+/// The operator that serves a location, and the location as that operator
+/// sees it. Most drives have one operator; a Seafile account has one per
+/// library, named by the location's first folder.
+pub fn resolve(account: &Account, secrets: &dyn Secrets, clients: &[SavedClient], loc: &Loc) -> Result<(opendal::blocking::Operator, Loc), String> {
+    if seafile::is_account_drive(account) {
+        return seafile::resolve(account, secrets, loc);
+    }
+    Ok((operator(account, secrets, clients)?, loc.clone()))
+}
+
+/// List a folder of a linked drive. A Seafile account's root lists its libraries.
+pub fn list_at(account: &Account, secrets: &dyn Secrets, clients: &[SavedClient], loc: &Loc) -> Result<Vec<Item>, String> {
+    if seafile::is_account_drive(account) && loc.is_root() {
+        return Ok(seafile::libraries(account, secrets)?.into_iter().map(library_item).collect());
+    }
+    let (op, inner) = resolve(account, secrets, clients, loc)?;
+    list(&op, &inner)
+}
+
+/// The type a Seafile library is listed with, read back by `library_mark`.
+const LIBRARY_MIME: &str = "application/x-seafile-library";
+
+fn library_item(lib: seafile::Library) -> Item {
+    let kind = match lib.kind {
+        seafile::Kind::Mine => "mine",
+        seafile::Kind::Shared => "shared",
+        seafile::Kind::Group => "group",
+    };
+    let lock = if lib.encrypted { ";encrypted" } else { "" };
+    Item { name: lib.name, is_dir: true, size: lib.size, modified: lib.modified, mime: Some(format!("{LIBRARY_MIME};{kind}{lock}")) }
+}
+
+/// For a listed Seafile library: whose it is and whether it is encrypted.
+pub fn library_mark(mime: Option<&str>) -> Option<(seafile::Kind, bool)> {
+    let rest = mime?.strip_prefix(LIBRARY_MIME)?.strip_prefix(';')?;
+    let kind = match rest.split(';').next()? {
+        "shared" => seafile::Kind::Shared,
+        "group" => seafile::Kind::Group,
+        _ => seafile::Kind::Mine,
+    };
+    Some((kind, rest.contains("encrypted")))
+}
+
 /// Drop a kept operator, after a disconnect or a failed sign-in.
 pub fn forget_operator(account: &str) {
+    seafile::forget(account);
     if let Ok(mut m) = OPERATORS.lock() {
         m.remove(account);
     }
@@ -652,6 +705,10 @@ pub fn info(account: &Account, secrets: &dyn Secrets, clients: &[SavedClient]) -
         }
         return oauth::about(account.provider, &token);
     }
+    if seafile::is_account_drive(account) {
+        seafile::libraries(account, secrets)?;
+        return Ok(seafile::usage(account, secrets));
+    }
     let op = operator(account, secrets, clients)?;
     op.list("/").map_err(describe)?;
     Ok(Info { email: None, used: None, total: None })
@@ -667,6 +724,8 @@ pub enum CloudMsg {
     Added { result: Result<Added, String> },
     /// A cloud job's progress and outcome.
     Op(ops::OpMsg),
+    /// A locked library was unlocked, or why not.
+    Unlocked { loc: Loc, result: Result<(), String> },
     /// Whether a saved drive path is a folder, for the rail and favorites.
     Kind { loc: Loc, is_dir: Result<bool, String> },
 }
@@ -716,7 +775,7 @@ pub fn refresh_all(accounts: &[Account], clients: &[SavedClient], secrets: Arc<d
 pub fn spawn_list(account: Account, clients: Vec<SavedClient>, secrets: Arc<dyn Secrets>, loc: Loc, out: Sender) {
     std::thread::spawn(move || {
         let started = std::time::Instant::now();
-        let result = operator(&account, secrets.as_ref(), &clients).and_then(|op| list(&op, &loc));
+        let result = list_at(&account, secrets.as_ref(), &clients, &loc);
         let ms = started.elapsed().as_secs_f64() * 1000.0;
         out.send(CloudMsg::Listed { loc, result, ms });
     });

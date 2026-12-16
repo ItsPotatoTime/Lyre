@@ -1830,6 +1830,7 @@ fn import_legacy_library() {
 fn load_prefs_from(s: &mut App, id: &str) {
     let prefs = rune::prefs::Prefs::open(id);
     (s.cloud.accounts, s.cloud.clients) = cloud::load_accounts(&prefs);
+    s.cloud.library_modes = prefs.get("seafile_library_modes").unwrap_or_default();
     let mut stored_dark = None;
     if let Some((sort, sort_desc, preview, mode, compact, filter, group, nav, hidden, dark)) =
         prefs.get::<(u8, bool, bool, u8, bool, u8, bool, bool, bool, bool)>("settings")
@@ -2050,6 +2051,7 @@ fn store_prefs(s: &App, put: &mut dyn FnMut(&str, serde_json::Value)) {
     for (key, value) in cloud::accounts_prefs(&s.cloud.accounts, &s.cloud.clients) {
         put(key, value);
     }
+    put("seafile_library_modes", json(&s.cloud.library_modes));
 }
 
 /// A cheap fingerprint of everything persisted, so poll saves only on change.
@@ -2093,7 +2095,7 @@ fn prefs_signature(s: &App) -> String {
         custom.fx_frosted,
         custom.fx_shadows,
         custom.fx_borders,
-    ) + &format!("|{:?}|{:?}", s.cloud.accounts, s.cloud.clients)
+    ) + &format!("|{:?}|{:?}|{:?}", s.cloud.accounts, s.cloud.clients, s.cloud.library_modes)
 }
 
 fn is_favorite(s: &App, path: &str) -> bool {
@@ -3748,6 +3750,10 @@ enum Ico {
     Eject,
     /// An application window: "Open with", and an app with no icon of its own.
     App,
+    /// A padlock: an encrypted Seafile library.
+    Lock,
+    /// Two people: a group's Seafile library.
+    People,
 }
 
 fn ico(p: Paint, which: Ico, size: f32, ink: Color) -> El {
@@ -4063,6 +4069,12 @@ fn ico(p: Paint, which: Ico, size: f32, ink: Color) -> El {
             .line([11.0, 15.0], [20.0, 15.0], W, LineCap::Round, ink)
             .line([11.0, 18.0], [17.0, 18.0], W, LineCap::Round, ink),
         Ico::Check => stroke(vec![[5.0, 12.0], [10.0, 17.0], [19.0, 7.0]], ink),
+        Ico::Lock => closed(vec![[6.0, 11.0], [18.0, 11.0], [18.0, 20.0], [6.0, 20.0]], ink)
+            .stroke(vec![[8.5, 11.0], [8.5, 8.0], [9.5, 5.5], [12.0, 4.5], [14.5, 5.5], [15.5, 8.0], [15.5, 11.0]], W, ink),
+        Ico::People => closed(circle(9.0, 8.5, 3.0), ink)
+            .stroke_with(circle(16.5, 9.5, 2.3), true, W, LineCap::Round, ink)
+            .stroke(vec![[3.5, 19.0], [4.5, 15.0], [9.0, 13.5], [13.5, 15.0], [14.5, 19.0]], W, ink)
+            .stroke(vec![[15.0, 14.0], [18.5, 14.5], [20.5, 18.0]], W, ink),
         Ico::Open => stroke(
             vec![[4.0, 11.0], [4.0, 20.0], [20.0, 20.0], [20.0, 11.0]],
             ink,
@@ -4400,7 +4412,9 @@ fn screenshot_thumb(index: usize, w: f32, h: f32) -> El {
 
 fn file_glyph(e: &Entry, p: Paint, size: f32) -> El {
     if e.is_dir {
-        return yellow_folder(size, p);
+        // A Seafile library carries whose it is, or a padlock, on its face.
+        let mark = cloudui::library_glyph(&e.type_label);
+        return folder(size, "#ffd66b", "#f0b232", "#d89427", mark, p);
     }
     match e.kind {
         Kind::App => app_glyph(&e.name, size, p),
@@ -6474,6 +6488,11 @@ fn menu_overlay(s: &App, p: Paint) -> El {
                             ),
                         );
                         h += MENU_ROW_H;
+                    }
+                    if cloudui::is_library(s, &path) {
+                        rows.push(menu_sep(p));
+                        h += 9.0;
+                        cloudui::library_menu(s, p, &path, &mut rows, &mut h);
                     }
                     rows.push(menu_sep(p));
                     h += 9.0;

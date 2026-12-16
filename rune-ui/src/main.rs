@@ -198,7 +198,9 @@ fn paint_base(dark: bool, scale: f32) -> Paint {
             disabled: c("#6e6e6e"),
             accent: c("#4cc2ff"),
             accent_fill: c("#0078d4"),
-            accent_ink: c("#003048"),
+            // White, as Fluent puts on #0078d4: the dark navy it had was
+            // about 3:1 against the fill and unreadable on primary buttons.
+            accent_ink: c("#ffffff"),
             hover: Color::WHITE.alpha(0.055),
             press: Color::WHITE.alpha(0.028),
             rail_sel: c("#2d2d2d"),
@@ -12662,11 +12664,9 @@ fn quick_access_content(s: &App, p: Paint) -> El {
     }
     let grid = col().w_full().pt(10.0).gap(6.0).child(line);
     let recent_on = s.quick_access_tab == 0;
-    let pill_ink = if s.theme == theme::Theme::Custom {
-        theme::contrast_ink(p.accent)
-    } else {
-        p.accent_ink
-    };
+    // The pills fill with accent, which is light in dark mode, so their ink is
+    // picked against it rather than taken from accent_ink.
+    let pill_ink = theme::contrast_ink(p.accent);
     let pills = row()
         .w_full()
         .pt(14.0)
@@ -18126,6 +18126,27 @@ mod theme_ui_tests {
         open_custom_panel(&mut s);
         assert!(s.custom.dark);
         assert!(s.dark);
+    }
+
+    #[test]
+    fn built_in_themes_keep_text_on_the_accent_readable() {
+        for theme in [theme::Theme::Dark, theme::Theme::Light] {
+            let mut s = init();
+            set_theme(&mut s, theme);
+            let p = paint(&s, 1.0);
+            // Primary buttons, chips and tick boxes put accent_ink on accent_fill.
+            assert!(
+                contrast_ratio(p.accent_fill, p.accent_ink) >= 4.5,
+                "unreadable accent_ink on accent_fill, dark={}",
+                s.dark
+            );
+            // The Quick Access pills fill with accent rather than accent_fill.
+            assert!(
+                contrast_ratio(p.accent, theme::contrast_ink(p.accent)) >= 4.5,
+                "unreadable pill ink, dark={}",
+                s.dark
+            );
+        }
     }
 
     #[test]

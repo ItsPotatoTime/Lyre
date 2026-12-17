@@ -121,6 +121,20 @@ impl Keys {
     }
 }
 
+/// The logon entry's command for the executable at `exe`.
+#[cfg(any(windows, test))]
+fn logon_command(exe: &str) -> String {
+    format!("\"{exe}\" --win-e-agent")
+}
+
+/// Whether the logon entry names another executable than `wanted`. An entry
+/// written by a development build keeps pointing at it after the installed app
+/// is in use, and that build starts at logon with a console.
+#[cfg(any(windows, test))]
+fn entry_is_stale(stored: &str, wanted: &str) -> bool {
+    !stored.trim().eq_ignore_ascii_case(wanted)
+}
+
 /// Whether this launch is the helper, from the command line.
 fn helper_requested(args: impl IntoIterator<Item = String>) -> bool {
     args.into_iter().any(|arg| arg == "--win-e-helper" || arg == "--win-e-agent")
@@ -674,14 +688,21 @@ mod platform {
         unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
         // Off the UI thread: starting a process is slow enough to feel. The
         // check repeats, so a helper that was closed or killed comes back.
-        let _ = std::thread::Builder::new().name("win-e-keeper".into()).spawn(|| loop {
-            if !mutex_exists(HELPER_MUTEX) {
-                let mode = if agent_enabled() { "--win-e-agent" } else { "--win-e-helper" };
-                if !launch(Some(mode)) {
-                    log("the shell would not start the win+e helper");
-                }
+        let _ = std::thread::Builder::new().name("win-e-keeper".into()).spawn(|| {
+            // The installed app owns the logon entry: one left by a development
+            // build is pointed back here. Development builds leave it alone.
+            if !cfg!(debug_assertions) {
+                repoint_entry();
             }
-            std::thread::sleep(Duration::from_secs(10));
+            loop {
+                if !mutex_exists(HELPER_MUTEX) {
+                    let mode = if agent_enabled() { "--win-e-agent" } else { "--win-e-helper" };
+                    if !launch(Some(mode)) {
+                        log("the shell would not start the win+e helper");
+                    }
+                }
+                std::thread::sleep(Duration::from_secs(10));
+            }
         });
     }
 
@@ -695,6 +716,49 @@ mod platform {
         asked == ERROR_SUCCESS
     }
 
+    /// The logon entry's command, when there is one.
+    fn stored_entry() -> Option<String> {
+        let sub_key = wide(RUN_SUBKEY);
+        let name = wide(RUN_NAME);
+        let mut len = 0u32;
+        let sized = unsafe {
+            RegGetValueW(HKEY_CURRENT_USER, sub_key.as_ptr(), name.as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), std::ptr::null_mut(), &mut len)
+        };
+        if sized != ERROR_SUCCESS {
+            return None;
+        }
+        let mut buffer = vec![0u16; (len as usize).div_ceil(2)];
+        let read = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                sub_key.as_ptr(),
+                name.as_ptr(),
+                RRF_RT_REG_SZ,
+                std::ptr::null_mut(),
+                buffer.as_mut_ptr() as *mut c_void,
+                &mut len,
+            )
+        };
+        if read != ERROR_SUCCESS {
+            return None;
+        }
+        let end = buffer.iter().position(|&unit| unit == 0).unwrap_or(buffer.len());
+        Some(String::from_utf16_lossy(&buffer[..end]))
+    }
+
+    /// Rewrites a logon entry that names another executable, so it starts this one.
+    fn repoint_entry() {
+        let Some(stored) = stored_entry() else { return };
+        let Ok(exe) = std::env::current_exe() else { return };
+        if !super::entry_is_stale(&stored, &super::logon_command(&exe.display().to_string())) {
+            return;
+        }
+        match set_agent(true) {
+            Ok(_) => log(&format!("the logon entry started {stored}; it now starts this copy")),
+            Err(err) => log(&format!("could not point the logon entry at this copy: {err}")),
+        }
+    }
+
     pub fn set_agent(enabled: bool) -> Result<bool, String> {
         let sub_key = wide(RUN_SUBKEY);
         let name = wide(RUN_NAME);
@@ -706,7 +770,7 @@ mod platform {
         let result = if enabled {
             match std::env::current_exe() {
                 Ok(exe) => {
-                    let value = wide(&format!("\"{}\" --win-e-agent", exe.display()));
+                    let value = wide(&super::logon_command(&exe.display().to_string()));
                     let written = unsafe { RegSetValueExW(key, name.as_ptr(), 0, REG_SZ, value.as_ptr() as *const u8, (value.len() * 2) as u32) };
                     if written == ERROR_SUCCESS { Ok(()) } else { Err(format!("Could not write the logon entry (error {written}).")) }
                 }
@@ -776,6 +840,17 @@ mod tests {
         assert_eq!(keys.feed(&sent, true, || true), Verdict::Pass);
         // Any other key with the Windows key held stays with the shell.
         assert_eq!(keys.feed(&key(0x44, true), true, || true), Verdict::Pass);
+    }
+
+    #[test]
+    fn a_logon_entry_for_another_build_is_stale() {
+        let installed = logon_command(r"C:\Users\ItsPotatoTime\AppData\Local\Lyre\lyre.exe");
+        assert_eq!(installed, r#""C:\Users\ItsPotatoTime\AppData\Local\Lyre\lyre.exe" --win-e-agent"#);
+        let debug = logon_command(r"C:\Projects\Lyre\rune-ui\target\debug\lyre-rune.exe");
+        assert!(entry_is_stale(&debug, &installed));
+        assert!(!entry_is_stale(&installed, &installed));
+        // Windows paths ignore case, and a hand edit may leave a trailing space.
+        assert!(!entry_is_stale(&format!("{} ", installed.to_lowercase()), &installed));
     }
 
     #[test]

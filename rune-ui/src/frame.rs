@@ -16,9 +16,71 @@
 //! extra crate is needed. Only the Windows path is runtime-tested on this machine.
 
 use rune::WindowHandle;
+use std::sync::Mutex;
 
-pub fn install(handle: &WindowHandle) {
-    imp::install(handle);
+/// The Rune key of the window whose turn it is (`App::turn_scope`). Every
+/// window of the process runs on the UI thread, one turn at a time, so the
+/// controls below act on the window the press or frame belongs to. A worker a
+/// turn started (the shell menu's) reads the window that started it.
+static CURRENT: Mutex<String> = Mutex::new(String::new());
+
+/// Make `key` the window the controls below act on, until the next call.
+pub fn enter(key: &str) {
+    let mut current = CURRENT.lock().unwrap_or_else(|e| e.into_inner());
+    if *current != key {
+        current.clear();
+        current.push_str(key);
+    }
+}
+
+fn current() -> String {
+    CURRENT.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// One native value per open window, by Rune window key.
+struct Slots<T: Copy>(Mutex<Vec<(String, T)>>);
+
+#[cfg_attr(not(any(target_os = "windows", target_os = "macos", target_os = "linux")), allow(dead_code))]
+impl<T: Copy> Slots<T> {
+    const fn new() -> Self {
+        Self(Mutex::new(Vec::new()))
+    }
+
+    fn set(&self, key: &str, value: T) {
+        let mut slots = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        match slots.iter_mut().find(|(k, _)| k == key) {
+            Some(slot) => slot.1 = value,
+            None => slots.push((key.to_string(), value)),
+        }
+    }
+
+    fn get(&self, key: &str) -> Option<T> {
+        let slots = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        slots.iter().find(|(k, _)| k == key).map(|(_, v)| *v)
+    }
+
+    fn remove(&self, key: &str) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).retain(|(k, _)| k != key);
+    }
+
+    /// The value of the window whose turn it is.
+    fn current(&self) -> Option<T> {
+        self.get(&current())
+    }
+}
+
+/// Take over the native window `handle` opened: its frame, resize edges and the
+/// drop target that sends OS drops to `drops`, the window's own channel.
+pub fn install(
+    handle: &WindowHandle,
+    drops: Option<std::sync::mpsc::Sender<crate::osdrag::OsDragMsg>>,
+) {
+    imp::install(handle, drops);
+}
+
+/// A window closed: forget its native handle.
+pub fn forget(key: &str) {
+    imp::forget(key);
 }
 
 /// The native window handle, for converting OS drag coordinates.
@@ -139,16 +201,28 @@ mod backdrop_spec {
 mod imp {
     use rune::WindowHandle;
     use rune::raw_window_handle::RawWindowHandle;
-    use std::sync::OnceLock;
-    use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+    use super::Slots;
+    use std::sync::Mutex;
 
-    static HWND: OnceLock<isize> = OnceLock::new();
-    /// The last side button pressed, for `poll` to take: 1 is back, 2 forward.
-    static SIDE_BUTTON: AtomicU8 = AtomicU8::new(0);
+    static HWND: Slots<isize> = Slots::new();
+    /// Per window, by handle: the last side button pressed, for `poll` to take
+    /// (1 is back, 2 forward), and the middle button released since the last
+    /// call, as a window point packed into one word: 0 is none, otherwise x in
+    /// the low half and y in the high.
+    static INPUT: Mutex<Vec<(isize, u8, u64)>> = Mutex::new(Vec::new());
     const WM_XBUTTONUP: u32 = 0x020C;
-    /// The middle button released since the last call, as a window point packed
-    /// into one word: 0 is none, otherwise x in the low half and y in the high.
-    static MIDDLE_PRESS: AtomicU64 = AtomicU64::new(0);
+
+    fn with_input<R>(hwnd: isize, f: impl FnOnce(&mut (isize, u8, u64)) -> R) -> R {
+        let mut input = INPUT.lock().unwrap_or_else(|e| e.into_inner());
+        let at = match input.iter().position(|i| i.0 == hwnd) {
+            Some(at) => at,
+            None => {
+                input.push((hwnd, 0, 0));
+                input.len() - 1
+            }
+        };
+        f(&mut input[at])
+    }
     const WM_MBUTTONUP: u32 = 0x0208;
     /// A browser Back or Forward key, or a mouse that reports its side buttons
     /// this way rather than as an X button.
@@ -323,7 +397,7 @@ mod imp {
             if msg == WM_XBUTTONUP {
                 let which = ((wparam >> 16) & 0xFFFF) as u8;
                 if which == 1 || which == 2 {
-                    SIDE_BUTTON.store(which, Ordering::Relaxed);
+                    with_input(hwnd, |i| i.1 = which);
                     // A taken message does not wake the runtime, and an idle
                     // window then never runs `poll`: the press sat unread until
                     // the pointer happened to move over the window, which is why
@@ -343,7 +417,7 @@ mod imp {
                 let x = (lparam as u16) as i16 as i64;
                 let y = ((lparam >> 16) as u16) as i16 as i64;
                 let packed = ((x + 0x8000) | ((y + 0x8000) << 16)) as u64;
-                MIDDLE_PRESS.store(packed, Ordering::Relaxed);
+                with_input(hwnd, |i| i.2 = packed);
                 RedrawWindow(hwnd, std::ptr::null(), std::ptr::null_mut(), RDW_INTERNALPAINT);
                 return 1;
             }
@@ -358,7 +432,7 @@ mod imp {
                     _ => 0,
                 };
                 if which != 0 {
-                    SIDE_BUTTON.store(which, Ordering::Relaxed);
+                    with_input(hwnd, |i| i.1 = which);
                     RedrawWindow(hwnd, std::ptr::null(), std::ptr::null_mut(), RDW_INTERNALPAINT);
                     // Handled, so Windows does not pass it on to the shell.
                     return 1;
@@ -369,12 +443,20 @@ mod imp {
     }
 
     pub fn hwnd() -> Option<isize> {
-        HWND.get().copied()
+        HWND.current()
+    }
+
+    pub fn forget(key: &str) {
+        if let Some(hwnd) = HWND.get(key) {
+            INPUT.lock().unwrap_or_else(|e| e.into_inner()).retain(|i| i.0 != hwnd);
+        }
+        HWND.remove(key);
     }
 
     /// The side button pressed since the last call, if any.
     pub fn take_side_button() -> Option<u8> {
-        match SIDE_BUTTON.swap(0, std::sync::atomic::Ordering::Relaxed) {
+        let hwnd = hwnd()?;
+        match with_input(hwnd, |i| std::mem::take(&mut i.1)) {
             0 => None,
             which => Some(which),
         }
@@ -382,7 +464,8 @@ mod imp {
 
     /// The middle press since the last call, in client pixels.
     pub fn take_middle_press() -> Option<(f32, f32)> {
-        let packed = MIDDLE_PRESS.swap(0, Ordering::Relaxed);
+        let hwnd = hwnd()?;
+        let packed = with_input(hwnd, |i| std::mem::take(&mut i.2));
         if packed == 0 {
             return None;
         }
@@ -394,7 +477,7 @@ mod imp {
     /// The client area, which is what the layout sees and what a saved size has
     /// to describe.
     pub fn content_size() -> Option<(u32, u32)> {
-        let &hwnd = HWND.get()?;
+        let hwnd = hwnd()?;
         // A minimised window reports the sliver it collapsed to, and saving that
         // is how a window came back at the smallest size allowed every time it
         // was minimised before closing. Its normal placement is the size worth
@@ -427,12 +510,15 @@ mod imp {
         (width > 0 && height > 0).then_some((width, height))
     }
 
-    pub fn install(handle: &WindowHandle) {
+    pub fn install(
+        handle: &WindowHandle,
+        drops: Option<std::sync::mpsc::Sender<crate::osdrag::OsDragMsg>>,
+    ) {
         let _ = handle.with_raw_handle(|raw| {
             if let RawWindowHandle::Win32(win) = raw.as_raw() {
                 let hwnd = win.hwnd.get();
-                let _ = HWND.set(hwnd);
-                if let Some(tx) = crate::osdrag::sender() {
+                HWND.set(handle.key(), hwnd);
+                if let Some(tx) = drops {
                     crate::osdrag::win::register(hwnd, tx);
                 }
                 const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
@@ -541,7 +627,7 @@ mod imp {
     }
 
     pub fn minimize() {
-        if let Some(&hwnd) = HWND.get() {
+        if let Some(hwnd) = hwnd() {
             unsafe {
                 ShowWindow(hwnd, SW_MINIMIZE);
             }
@@ -549,7 +635,7 @@ mod imp {
     }
 
     pub fn toggle_maximize() -> bool {
-        let Some(&hwnd) = HWND.get() else {
+        let Some(hwnd) = hwnd() else {
             return false;
         };
         unsafe {
@@ -601,7 +687,7 @@ mod imp {
     }
 
     pub fn apply_backdrop(backdrop: crate::theme::BackdropStyle, dark: bool) {
-        if let Some(&hwnd) = HWND.get() {
+        if let Some(hwnd) = hwnd() {
             apply_backdrop_hwnd(hwnd, backdrop, dark);
         }
     }
@@ -723,10 +809,10 @@ mod imp {
 mod imp {
     use rune::WindowHandle;
     use rune::raw_window_handle::RawWindowHandle;
+    use super::Slots;
     use std::ffi::{CString, c_void};
-    use std::sync::OnceLock;
 
-    static NSW: OnceLock<usize> = OnceLock::new();
+    static NSW: Slots<usize> = Slots::new();
 
     unsafe extern "C" {
         fn sel_registerName(name: *const i8) -> *mut c_void;
@@ -738,18 +824,25 @@ mod imp {
         unsafe { sel_registerName(c.as_ptr()) }
     }
 
-    pub fn install(handle: &WindowHandle) {
+    pub fn install(
+        handle: &WindowHandle,
+        _drops: Option<std::sync::mpsc::Sender<crate::osdrag::OsDragMsg>>,
+    ) {
         let _ = handle.with_raw_handle(|raw| {
             if let RawWindowHandle::AppKit(w) = raw.as_raw() {
                 // The raw handle gives the view; ask it for its window.
                 let ns_window = unsafe { objc_msgSend(w.ns_view.as_ptr(), sel("window")) };
-                let _ = NSW.set(ns_window);
+                NSW.set(handle.key(), ns_window);
             }
         });
     }
 
+    pub fn forget(key: &str) {
+        NSW.remove(key);
+    }
+
     fn window() -> Option<*mut c_void> {
-        NSW.get().map(|&p| p as *mut c_void)
+        NSW.current().map(|p| p as *mut c_void)
     }
 
     pub fn minimize() {
@@ -788,16 +881,27 @@ mod imp {
 mod imp {
     use rune::WindowHandle;
     use rune::raw_window_handle::RawWindowHandle;
-    use std::sync::OnceLock;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use super::Slots;
 
-    static XWINDOW: OnceLock<u64> = OnceLock::new();
-    static ZOOM: AtomicBool = AtomicBool::new(false);
+    static XWINDOW: Slots<u64> = Slots::new();
+    /// Whether each window was last zoomed, by key: neither Hyprland's dispatch
+    /// nor the EWMH toggle answers with the state it left.
+    static ZOOM: Slots<bool> = Slots::new();
 
-    pub fn install(handle: &WindowHandle) {
+    fn zoom_toggled() -> bool {
+        let key = super::current();
+        let now = !ZOOM.get(&key).unwrap_or(false);
+        ZOOM.set(&key, now);
+        now
+    }
+
+    pub fn install(
+        handle: &WindowHandle,
+        _drops: Option<std::sync::mpsc::Sender<crate::osdrag::OsDragMsg>>,
+    ) {
         let _ = handle.with_raw_handle(|raw| {
             if let RawWindowHandle::Xlib(x) = raw.as_raw() {
-                let _ = XWINDOW.set(x.window as u64);
+                XWINDOW.set(handle.key(), x.window);
             }
             if let RawWindowHandle::Wayland(_) = raw.as_raw() {
                 crate::osdrag::linux::set_wayland();
@@ -823,30 +927,31 @@ mod imp {
             hyprctl("movetoworkspacesilent special:minimized");
             return;
         }
-        if let Some(&win) = XWINDOW.get() {
+        if let Some(win) = XWINDOW.current() {
             x11::minimize(win);
         }
+    }
+
+    pub fn forget(key: &str) {
+        XWINDOW.remove(key);
+        ZOOM.remove(key);
     }
 
     pub fn toggle_maximize() -> bool {
         if hyprland() {
             // Hyprland fullscreen mode 1 is maximize; the dispatch toggles it.
             hyprctl("fullscreen 1");
-            let now = !ZOOM.load(Ordering::Relaxed);
-            ZOOM.store(now, Ordering::Relaxed);
-            return now;
+            return zoom_toggled();
         }
-        if let Some(&win) = XWINDOW.get() {
+        if let Some(win) = XWINDOW.current() {
             x11::toggle_maximize(win);
-            let now = !ZOOM.load(Ordering::Relaxed);
-            ZOOM.store(now, Ordering::Relaxed);
-            return now;
+            return zoom_toggled();
         }
         false
     }
 
     pub fn apply_backdrop(backdrop: crate::theme::BackdropStyle, _dark: bool) {
-        if let Some(&win) = XWINDOW.get() {
+        if let Some(win) = XWINDOW.current() {
             x11::set_blur_behind(win, super::backdrop_spec::x11_blur_behind(backdrop));
         }
     }
@@ -1043,7 +1148,12 @@ mod imp {
 mod imp {
     use rune::WindowHandle;
 
-    pub fn install(_handle: &WindowHandle) {}
+    pub fn install(
+        _handle: &WindowHandle,
+        _drops: Option<std::sync::mpsc::Sender<crate::osdrag::OsDragMsg>>,
+    ) {
+    }
+    pub fn forget(_key: &str) {}
     pub fn minimize() {}
     pub fn toggle_maximize() -> bool {
         false

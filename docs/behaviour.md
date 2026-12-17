@@ -114,6 +114,39 @@ or an archiver nobody has heard of gets the same treatment. Ordinary drops from 
 file manager are left exactly as they were, and a source file is never renamed
 away. [Platform detail](platforms.md#dragging-out-of-an-archive)
 
+## Tabs and windows
+
+Lyre runs as one process. A folder opened while it runs, from the desktop, from
+another app or from the command line, becomes a new tab in the window used last,
+which comes to the front. A launch with no folder (Win+E, the Start menu) opens a
+new tab on Quick Access there. Each installed copy is its own instance, so a
+development build runs beside the installed app rather than handing it folders.
+An Open or Save dialog Lyre answers for another app stays a process of its own.
+
+On Windows, and for a plain path on Linux, the running process only hears that
+it was launched again, not with what: the later launch writes its folder to a
+hand-off file under the app's state folder first, and the running window reads
+it when the launch arrives. A file that nobody read is removed after a minute.
+Linux desktop entries pass a `file://` URI, and macOS keeps one process per app;
+both deliver the folder to the running window directly.
+
+A tab dragged along the strip reorders, with a mark where it will land. Pulled
+more than a tab's height off the strip, it leaves: let go there and it opens in
+a window of its own, at the size of the window it came from, with the tab under
+the pointer. Over another Lyre window's strip, that window marks where it would
+land, and letting go moves it there. A moved tab keeps its folder, its listing
+and its back and forward history. A window's only tab carries the window itself,
+and dropped on another window's strip it joins that window and its own closes.
+
+Settings are shared: a change made in one window (the theme, a pin, a favorite)
+shows in the others at once, and none writes back what it read before. Each
+window keeps its own size.
+
+Moving a tab between windows needs the pointer's desktop position, which Wayland
+does not give an app: there a tab can still be reordered and torn out into a
+window of its own, but not dropped into another window, and a window's only tab
+does not carry its window.
+
 ## Paste conflicts
 
 A paste that would land on an existing name asks first: keep both, which numbers

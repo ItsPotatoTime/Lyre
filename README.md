@@ -35,6 +35,11 @@ Rune's own GPU renderer, with no webview and no JavaScript in the shipped app.
 - **Explorer's shell, everywhere.** Tabs, command bar, address bar with a folding
   breadcrumb, navigation rail, details and large-icon views, sortable columns,
   group by date, compact density.
+- **One window, many tabs.** A folder opened from the desktop or another app
+  while Lyre runs opens as a tab in the window used last, not a new window.
+  Drag a tab along the strip to reorder it, off the strip to give it a window of
+  its own, or onto another Lyre window's strip to move it there.
+  [How it works](docs/behaviour.md#tabs-and-windows)
 - **Real file operations.** Copy, cut and paste with a conflict prompt, delete to
   the trash, rename in place, new folder or file, properties, set a picture as
   the wallpaper, and open with any registered application.
@@ -232,7 +237,7 @@ The two side buttons on a mouse are back and forward, walking the same per-tab
 history as `Alt+Left` and `Alt+Right`.
 
 `Ctrl+N`, `Ctrl+D`, `Alt+Z`, `Alt+P` and `F6` do nothing on purpose: there is no
-second window or pin gesture behind them yet, and a shortcut that silently does
+new-window or pin gesture behind them yet, and a shortcut that silently does
 the wrong thing is worse than one that is absent.
 
 ## Status

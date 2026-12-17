@@ -6,6 +6,11 @@ release notes rather than a second copy of them.
 
 ## [Unreleased]
 
+### Added
+
+- **Folders open as tabs.** Opening a folder from the desktop, another app or Win+E while Lyre runs adds a tab to the window used last and brings it forward, instead of opening another window. [docs/behaviour.md](docs/behaviour.md#tabs-and-windows)
+- **Drag tabs between windows.** Drag a tab along the strip to reorder it, off the strip to open it in a window of its own, or onto another Lyre window's strip to move it there, folder, listing and history included. A window's only tab moves the window, and joins another window when dropped on its strip. Settings changed in one window show in the others at once.
+
 ## [0.4.2]
 
 An incremental release: Network becomes Cloud, with Google Drive, OneDrive, Dropbox, WebDAV, Seafile and S3 drives, two-way folder sync, and Win+E opening Lyre.

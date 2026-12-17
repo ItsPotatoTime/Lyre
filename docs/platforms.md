@@ -17,7 +17,9 @@ Lyre registers as the handler for `inode/directory`: a `.desktop` entry in
 `~/.local/share/applications` declaring that type, set with `xdg-mime default`.
 Folders then open here whether they come from the desktop or from another
 application. The entry uses `%U`, so the folder arrives as an argument and the
-first tab opens it rather than Quick Access.
+first tab opens it rather than Quick Access. While Lyre runs, a folder opened
+this way becomes a new tab in the window used last
+([Tabs and windows](behaviour.md#tabs-and-windows)).
 
 The window offers this once at startup. "Never show this again" is stored as a
 preference, and the More menu can turn the offer back on or act on it directly.
@@ -52,7 +54,10 @@ Anything that launches Explorer by full path still gets Explorer, which includes
 a second double-click inside an Explorer window, because that window navigates
 itself. A launch the window cannot serve is handed to `explorer.exe` instead of
 being dropped: a `/select`, a `shell:` namespace, a `::{CLSID}`, or one of
-Explorer's own switches. A file argument opens the folder that holds it.
+Explorer's own switches. A file argument opens the folder that holds it. While
+Lyre runs, every folder opened this way becomes a new tab in the window used
+last instead of a window of its own
+([Tabs and windows](behaviour.md#tabs-and-windows)).
 
 ### Win+E on Windows
 

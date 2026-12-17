@@ -44,10 +44,10 @@ pub struct DragPreview {
 static SENDER: std::sync::Mutex<Option<std::sync::mpsc::Sender<OsDragMsg>>> =
     std::sync::Mutex::new(None);
 
-/// The window's drop target is registered at native creation, after `init`
-/// built the channel; this is how the two meet. The last built app is the one
-/// that runs (the startup scan builds an app too), so its sender wins: keeping
-/// the first instead left every OS drop on a channel nobody read.
+/// Where a drag-out's end is reported: the channel of the window the drag left.
+/// Each window's drop target gets its own channel when the window is created;
+/// a drag-out has no window of its own once OLE or the compositor runs it, so
+/// the window that starts one names itself here first.
 pub fn set_sender(tx: std::sync::mpsc::Sender<OsDragMsg>) {
     if let Ok(mut sender) = SENDER.lock() {
         *sender = Some(tx);

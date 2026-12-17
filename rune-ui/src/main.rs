@@ -38,9 +38,11 @@ mod defaultmanager;
 mod fileops;
 mod frame;
 mod imagery;
+mod instance;
 mod known;
 mod legacy;
 mod metadata;
+mod multiwin;
 mod openwith;
 mod osdrag;
 mod picker;
@@ -1137,6 +1139,9 @@ struct App {
     tail_folders: Vec<(String, String)>,
     /// Drops the OS thread staged and handed over, and the staging roots the
     /// running paste still needs alive.
+    /// This window's end of its OS drop channel: its drop target sends here, and
+    /// so does a drag-out it starts.
+    osdrop_tx: std::sync::mpsc::Sender<osdrag::OsDragMsg>,
     osdrop_rx: Option<std::sync::mpsc::Receiver<osdrag::OsDragMsg>>,
     drop_staged: Vec<PathBuf>,
     /// The element key an OS drag hovers over: the same highlight an internal
@@ -1299,6 +1304,15 @@ struct App {
     /// tab's live state stays in the flat fields above; this holds the rest.
     tabs: Vec<Tab>,
     active_tab: usize,
+    /// A tab being dragged by its handle in the strip, if one is.
+    tab_drag: Option<TabDrag>,
+    /// Where a tab dragged from another Lyre window would land in this strip.
+    incoming_slot: Option<usize>,
+    /// This window's key among the process's windows (`multiwin`).
+    window_key: String,
+    /// The folder the launch's own arguments opened, so the same folder handed
+    /// to `on_open_files` for that launch (Linux) does not open twice.
+    launch_folder: Option<PathBuf>,
     /// Set when this window is another app's Open, Save or Select Folder
     /// dialog: the picker bar's state. The request itself is in `picker`.
     pick: Option<Pick>,
@@ -2511,6 +2525,7 @@ fn poll(s: &mut App, _t: f64, tx: &mut Tx) -> bool {
     #[cfg(target_os = "windows")]
     if let Some((paths, preview)) = s.pending_os_drag.take() {
         if let Some(hwnd) = frame::hwnd() {
+            osdrag::set_sender(s.osdrop_tx.clone());
             osdrag::win::request_start(hwnd, paths, preview);
         } else {
             s.os_drag = None;
@@ -2578,6 +2593,7 @@ fn poll(s: &mut App, _t: f64, tx: &mut Tx) -> bool {
         if sig != s.prefs_sig {
             persist(s);
             s.prefs_sig = sig;
+            multiwin::prefs_saved(&s.window_key);
         }
     }
     // Once at launch, unless this is a headless scene render: check quietly for
@@ -3509,15 +3525,25 @@ fn load(s: &mut App, f: Fixture) {
 }
 
 fn init() -> App {
+    init_with(None)
+}
+
+/// A window's state: the launch's own folder, or with `moved`, a tab dragged
+/// out of another window, which arrives with its listing and history.
+fn init_with(moved: Option<Tab>) -> App {
     let started = std::time::Instant::now();
     // Where to start. An explicit path is a request: the folder handler passing a
     // folder to open, or LYRE_RUNE_PATH for development. With neither, the window
     // opens on Quick Access rather than on whatever folder the process happened
     // to start in, which for an installed copy is its own install folder.
-    let requested = picker::request()
-        .map(|request| picker::start_folder(request, home_dir().as_deref()))
-        .or_else(|| std::env::var("LYRE_RUNE_PATH").map(PathBuf::from).ok())
-        .or_else(|| defaultmanager::startup_path().map(PathBuf::from));
+    let launched = if moved.is_some() { None } else { defaultmanager::startup_path().map(PathBuf::from) };
+    let requested = match &moved {
+        Some(tab) => Some(tab.root.clone()),
+        None => picker::request()
+            .map(|request| picker::start_folder(request, home_dir().as_deref()))
+            .or_else(|| std::env::var("LYRE_RUNE_PATH").map(PathBuf::from).ok())
+            .or_else(|| launched.clone()),
+    };
     let start_quick_access = requested.is_none();
     let root = match requested {
         // A link the shell will not read through is shown as the folder it
@@ -3527,8 +3553,10 @@ fn init() -> App {
             std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
         }),
     };
+    let launch_folder = launched.filter(|launched| instance::same_folder(launched, &root)).map(|_| root.clone());
     let scan_at = std::time::Instant::now();
-    let (entries, scan_ms) = scan(&root);
+    // A moved tab brings its own listing; the root is read again after it lands.
+    let (entries, scan_ms) = if moved.is_some() { (Vec::new(), 0.0) } else { scan(&root) };
     timing("init scan", scan_at);
     let crumbs: Vec<String> = root
         .components()
@@ -3544,7 +3572,6 @@ fn init() -> App {
     let (rescan_tx, rescan_rx) = std::sync::mpsc::channel::<watch::Refreshed>();
     let (osdrop_tx, osdrop_rx) = std::sync::mpsc::channel::<osdrag::OsDragMsg>();
     let (shell_tx, shell_rx) = std::sync::mpsc::channel::<ShellMsg>();
-    osdrag::set_sender(osdrop_tx);
     osdrag::sweep_stale();
     fileops::sweep_stale_backups();
     std::thread::spawn(move || {
@@ -3646,6 +3673,7 @@ fn init() -> App {
         address_edit: None,
         rect_crumb_tail: Live::new([0.0; 4]),
         tail_folders: Vec::new(),
+        osdrop_tx,
         osdrop_rx: Some(osdrop_rx),
         drop_staged: Vec::new(),
         os_hover: None,
@@ -3735,6 +3763,10 @@ fn init() -> App {
         volumes_rx: None,
         tabs: Vec::new(),
         active_tab: 0,
+        tab_drag: None,
+        incoming_slot: None,
+        window_key: multiwin::FIRST.to_string(),
+        launch_folder,
         pick: picker::request().map(Pick::new),
         cloud: cloudui::CloudState::new(),
     };
@@ -3746,6 +3778,14 @@ fn init() -> App {
     refresh_visible(&mut app);
     app.tabs = vec![capture_tab(&app)];
     app.active_tab = 0;
+    if let Some(tab) = moved {
+        restore_tab(&mut app, &tab);
+        app.tabs = vec![tab];
+        // The update check and the default-app offer belong to the launch, which
+        // the first window already made.
+        app.startup_check_done = true;
+        rescan_restored(&mut app);
+    }
     app.prefs_sig = prefs_signature(&app);
     timing("init total", started);
     app
@@ -4973,6 +5013,7 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
         .child(status_bar(s, p))
         .child(scroll_thumb(s, p))
         .child(drag_overlay(s, p))
+        .child(tab_drag_overlay(s, p))
         .child(menu_overlay(s, p))
         .child(openwith_overlay(s, p))
         .child(custom_colors_overlay(s, p))
@@ -5066,8 +5107,247 @@ fn tab_button(s: &App, p: Paint, index: usize, tab: &Tab) -> El {
                 .help("Close tab")
                 .on_press(move |s: &mut App| close_tab_at(s, index)),
         );
+    // Lifted out of the strip, the tab leaves a faded copy behind until it lands.
+    let lifted = s.tab_drag.as_ref().is_some_and(|d| d.moved && d.index == index && s.tabs.len() > 1);
+    let b = b.opacity(if lifted { 0.4 } else { 1.0 });
+    // An Open or Save dialog is one window answering one app: its tabs stay put.
+    let b = if s.pick.is_none() {
+        b.on_drag(move |s: &mut App, d: &mut rune::Drag, tx: &mut Tx| tab_drag(s, index, d, tx))
+    } else {
+        b
+    };
     // Alt+click closes, as it does in a browser; a plain click switches.
     b.on_press_tx(move |s: &mut App, tx: &mut Tx| tab_pressed(s, index, tx.mods().alt))
+}
+
+/// A tab held by the pointer in the strip.
+#[derive(Clone, Debug)]
+struct TabDrag {
+    index: usize,
+    /// Where the pointer took the tab, in the tab's own points.
+    grab: [f32; 2],
+    /// The pointer now, in window points.
+    at: [f32; 2],
+    /// The pointer and the window's place at the press, in desktop pixels: a
+    /// window's only tab carries the window itself.
+    press_screen: Option<(i32, i32)>,
+    window_origin: Option<(i32, i32)>,
+    /// Past the few points that tell a drag from a click.
+    moved: bool,
+    /// Pulled far enough off the strip to leave it.
+    torn: bool,
+    /// Over another Lyre window's strip: its key and the slot it would land in.
+    over: Option<(String, usize)>,
+}
+
+const TAB_W: f32 = 180.0;
+const TAB_GAP: f32 = 2.0;
+const TAB_STRIP_PAD: f32 = 8.0;
+/// How far past the strip a tab is pulled before it leaves it.
+const TAB_TEAR: f32 = 36.0;
+
+/// The slot a tab let go at `x` of a strip lands in, among `count` tabs.
+fn tab_slot_at(x: f32, count: usize) -> usize {
+    let pitch = TAB_W + TAB_GAP;
+    let slot = ((x - TAB_STRIP_PAD) / pitch + 0.5).floor().max(0.0);
+    (slot as usize).min(count)
+}
+
+/// Whether a window point is on the strip, or near enough that a tab let go
+/// there stays in it.
+fn on_tab_strip(at: [f32; 2], width: f32) -> bool {
+    at[1] >= -TAB_TEAR && at[1] <= TAB_H + TAB_TEAR && at[0] >= -TAB_TEAR && at[0] <= width + TAB_TEAR
+}
+
+/// A tab dragged by its handle: along the strip it reorders, pulled off it it
+/// opens in a window of its own, and over another Lyre window's strip it moves
+/// there. A window's only tab carries the window, and dropped on another
+/// window's strip it joins that window and this one closes.
+fn tab_drag(s: &mut App, index: usize, d: &mut rune::Drag, tx: &mut Tx) {
+    match d.phase {
+        Phase::Down => {
+            let window_origin =
+                if s.tabs.len() == 1 { multiwin::placement(&s.window_key).map(|p| p.position) } else { None };
+            s.tab_drag = Some(TabDrag {
+                index,
+                grab: [d.x, d.y],
+                at: d.window_point(),
+                press_screen: d.screen_point(),
+                window_origin,
+                moved: false,
+                torn: false,
+                over: None,
+            });
+        }
+        Phase::Move => {
+            let width = s.rect_window.get()[2];
+            let lone = s.tabs.len() == 1;
+            let key = s.window_key.clone();
+            let Some(drag) = s.tab_drag.as_mut() else { return };
+            if !drag.moved && d.dx * d.dx + d.dy * d.dy < 16.0 {
+                return;
+            }
+            drag.moved = true;
+            drag.at = d.window_point();
+            let screen = d.screen_point();
+            drag.over = screen
+                .and_then(|point| multiwin::window_at(point, &key))
+                .filter(|(_, local)| local[1] <= TAB_H + TAB_TEAR)
+                .map(|(target, local)| (target, tab_slot_at(local[0], usize::MAX)));
+            drag.torn = !on_tab_strip(drag.at, width);
+            if lone
+                && let (Some(origin), Some(press), Some(now)) = (drag.window_origin, drag.press_screen, screen)
+            {
+                multiwin::set_position(&key, (origin.0 + now.0 - press.0, origin.1 + now.1 - press.1));
+            }
+            multiwin::hover(drag.over.as_ref().map(|(target, slot)| (target.as_str(), *slot)));
+        }
+        Phase::Up => {
+            multiwin::hover(None);
+            let Some(drag) = s.tab_drag.take() else { return };
+            let lone = s.tabs.len() == 1;
+            if d.cancelled() {
+                if lone && let Some(origin) = drag.window_origin {
+                    multiwin::set_position(&s.window_key, origin);
+                }
+                return;
+            }
+            if !drag.moved || drag.index >= s.tabs.len() {
+                return;
+            }
+            if let Some((target, slot)) = drag.over {
+                let tab = detach_tab(s, drag.index);
+                if multiwin::hand_tab(&target, tab.clone(), slot) {
+                    if lone {
+                        tx.close_window();
+                    }
+                    return;
+                }
+                // The window went while the tab was on its way: keep it here.
+                if !lone {
+                    s.tabs.push(tab);
+                }
+                return;
+            }
+            if lone {
+                // The window moved with the tab.
+                return;
+            }
+            if drag.torn {
+                tear_out(s, drag.index, drag.grab, d.screen_point());
+            } else {
+                move_tab(s, drag.index, tab_slot_at(drag.at[0], s.tabs.len()));
+            }
+        }
+    }
+}
+
+/// Take a tab out of the strip with its whole state, the showing one included.
+/// The window's only tab stays where it is: the caller closes the window.
+fn detach_tab(s: &mut App, index: usize) -> Tab {
+    if index == s.active_tab {
+        end_quick_filter(s);
+        s.tabs[index] = capture_tab(s);
+    }
+    let tab = s.tabs[index].clone();
+    if s.tabs.len() > 1 {
+        close_tab_at(s, index);
+    }
+    tab
+}
+
+/// Move the tab at `from` to `slot`, counted among the tabs before the move.
+fn move_tab(s: &mut App, from: usize, slot: usize) {
+    if from >= s.tabs.len() {
+        return;
+    }
+    let to = if slot > from { slot - 1 } else { slot }.min(s.tabs.len() - 1);
+    if to == from {
+        return;
+    }
+    let tab = s.tabs.remove(from);
+    s.tabs.insert(to, tab);
+    let active = s.active_tab;
+    s.active_tab = if active == from {
+        to
+    } else if from < active && to >= active {
+        active - 1
+    } else if from > active && to <= active {
+        active + 1
+    } else {
+        active
+    };
+}
+
+/// Open the tab at `index` in a window of its own, placed so the tab sits
+/// under the pointer where it was let go (`screen`, desktop pixels).
+fn tear_out(s: &mut App, index: usize, grab: [f32; 2], screen: Option<(i32, i32)>) {
+    let scale = s.scale.get().max(0.5);
+    let size = frame::content_size();
+    let tab = detach_tab(s, index);
+    let position = screen.map(|(x, y)| {
+        (
+            x - ((TAB_STRIP_PAD + grab[0]) * scale).round() as i32,
+            y - ((TAB_H - TAB_ITEM_H + grab[1]) * scale).round() as i32,
+        )
+    });
+    let mut state = init_with(Some(tab));
+    state.window_key = multiwin::next_key();
+    rune::open_window(lyre_window(state.window_key.clone(), Some(state), position, size, false));
+}
+
+/// Tabs another window handed to this one (`multiwin::hand_tab`): each lands
+/// at its slot and shows.
+fn receive_tabs(s: &mut App) {
+    s.incoming_slot = None;
+    for (tab, slot) in multiwin::take_incoming(&s.window_key) {
+        let slot = slot.min(s.tabs.len());
+        s.tabs.insert(slot, tab);
+        if slot <= s.active_tab {
+            s.active_tab += 1;
+        }
+        switch_tab(s, slot);
+    }
+}
+
+/// The dragged tab under the pointer, and the mark where it would land.
+fn tab_drag_overlay(s: &App, p: Paint) -> El {
+    let mark = |slot: usize| {
+        let x = TAB_STRIP_PAD + slot as f32 * (TAB_W + TAB_GAP) - TAB_GAP / 2.0 - 1.0;
+        el().key("tab-landing").absolute(x, TAB_H - TAB_ITEM_H + 4.0).size(2.0, TAB_ITEM_H - 8.0).radius(1.0).fill(p.accent)
+    };
+    if let Some(slot) = s.incoming_slot {
+        return mark(slot.min(s.tabs.len()));
+    }
+    let Some(drag) = &s.tab_drag else { return el().key("tab-drag-none") };
+    if !drag.moved || s.tabs.len() == 1 || drag.over.is_some() || drag.index >= s.tabs.len() {
+        return el().key("tab-drag-none");
+    }
+    let (name, view, root) = if drag.index == s.active_tab {
+        (s.tab.clone(), s.view, s.root.clone())
+    } else {
+        let tab = &s.tabs[drag.index];
+        (tab.name.clone(), tab.view, tab.root.clone())
+    };
+    let chip = row()
+        .key("tab-ghost")
+        .absolute(drag.at[0] - drag.grab[0], drag.at[1] - drag.grab[1])
+        .h(TAB_ITEM_H)
+        .w(TAB_W)
+        .radius(8.0)
+        .fill(p.tab)
+        .border(p.hair, p.field_line)
+        .opacity(0.92)
+        .pl(12.0)
+        .pr(6.0)
+        .gap(8.0)
+        .items_center()
+        .child(place_glyph(place_of(view, &root).index(), 16.0))
+        .child(text(name.as_str()).font(CAPTION).color(p.text).grow(1.0).min_w(0.0).truncate());
+    if drag.torn {
+        return chip;
+    }
+    el().key("tab-drag").absolute(0.0, 0.0).child(mark(tab_slot_at(drag.at[0], s.tabs.len()))).child(chip)
 }
 
 /// A press on a tab: Alt closes it, anything else switches to it.
@@ -9948,6 +10228,7 @@ fn row_drag(s: &mut App, rect_i: usize, ei: usize, d: &mut rune::Drag, tx: &mut 
                     s.drag = None;
                     s.drag_press = None;
                     s.os_drag = Some(paths.iter().map(|p| p.to_string_lossy().into_owned()).collect());
+                    osdrag::set_sender(s.osdrop_tx.clone());
                     osdrag::linux::start_drag_out(&paths);
                     return;
                 }
@@ -14035,6 +14316,465 @@ const UPDATE_SCENE_NOTES: &str = "A release that adds type-to-filter, new files 
 - **Permanent delete and Empty Recycle Bin.** Both run in the background with progress and can be cancelled. See [docs/cloud.md](docs/cloud.md) for drives.
 - **Title bar on Windows.** The native title bar no longer appears above the tab strip.";
 
+/// A Lyre window under `key`. `state` is the window's own state when it is
+/// built already (a tab dragged out of another window); without it the
+/// launch's folder opens. `position` and `size` are physical pixels.
+fn lyre_window(
+    key: String,
+    state: Option<App>,
+    position: Option<(i32, i32)>,
+    size: Option<(u32, u32)>,
+    picking: bool,
+) -> rune::WindowSpec<App> {
+    let (wants_transparent, startup_backdrop, startup_dark) = startup_backdrop_prefs();
+    let startup_transparent = wants_transparent || cfg!(target_os = "macos");
+    let app = rune::App::new(app_spec())
+        .turn_scope(enter_window, |_: &mut App| {})
+        .on_focus(window_focused)
+        .on_close(window_closed)
+        .on_reopen(reopened)
+        .on_open_files(files_opened);
+    let mut window = WindowSpec::from_app(key.clone(), app);
+    if let Some(state) = state {
+        window = window.state(state);
+    }
+    // macOS rounds a transparent borderless window through Rune's own corner
+    // radius; Windows rounds through DWM in frame::install; Linux leaves the
+    // corners to the compositor.
+    let window = window.configured_options(
+        WindowOptions {
+            borderless: true,
+            resizable: true,
+            position,
+            min_size: Some((MIN_W, MIN_H)),
+            physical_size: size,
+            transparent: startup_transparent,
+            ..Default::default()
+        }
+        .macos(rune::MacWindowOptions::default().corner_radius(8.0)),
+    );
+    // The folder watch rescan lands on a worker thread; this handle is how
+    // it wakes the event loop without any polling timer on the UI side.
+    let app_handle = window.app.handle();
+    multiwin::register(&key, app_handle.clone());
+    let wake = app_handle.clone();
+    // The window's drop target is registered when the native window exists,
+    // which may come before or after this update reaches the state, so the
+    // channel is made here and each side takes its end.
+    let (drops, drops_rx) = std::sync::mpsc::channel::<osdrag::OsDragMsg>();
+    let drops_for_state = drops.clone();
+    let key_for_state = key.clone();
+    app_handle.update(move |s: &mut App, _tx: &mut Tx| {
+        s.waker = Some(std::sync::Arc::new(move || wake.wake()));
+        s.startup_transparent = startup_transparent;
+        s.applied_backdrop = Some((startup_backdrop, startup_dark));
+        s.window_key = key_for_state;
+        s.osdrop_tx = drops_for_state;
+        s.osdrop_rx = Some(drops_rx);
+        frame::enter(&s.window_key);
+    });
+    window.on_created(move |handle| {
+        frame::install(&handle, Some(drops));
+        frame::enter(handle.key());
+        frame::apply_backdrop_to(&handle, startup_backdrop, startup_dark);
+        if picking && let Some(hwnd) = frame::hwnd() {
+            picker::attach_window(hwnd);
+        }
+        multiwin::attach(&key, handle);
+    })
+}
+
+/// Each turn of a window acts on that window's frame (`frame::enter`).
+fn enter_window(s: &mut App) {
+    frame::enter(&s.window_key);
+}
+
+fn window_focused(s: &mut App, focused: bool, _tx: &mut Tx) {
+    if focused {
+        multiwin::focused(&s.window_key);
+    }
+}
+
+fn window_closed(s: &mut App, _tx: &mut Tx) {
+    multiwin::hover(None);
+    multiwin::closed(&s.window_key);
+    frame::forget(&s.window_key);
+}
+
+/// Lyre was launched again while it runs (Windows, Linux), or reopened from the
+/// Dock (macOS). The window used last takes the folders the launches handed
+/// over, each as a tab, and a launch with no folder (Win+E, the Start menu)
+/// opens a new tab there. False lets Rune bring that window forward.
+fn reopened(s: &mut App, _visible: bool, _tx: &mut Tx) -> bool {
+    if !multiwin::is_front(&s.window_key) || s.pick.is_some() {
+        return false;
+    }
+    let handed = instance::take_handed();
+    if handed.is_empty() {
+        // A Dock click on macOS is not a launch: it only brings Lyre forward.
+        if cfg!(any(target_os = "windows", target_os = "linux")) {
+            new_tab(s);
+        }
+    } else {
+        open_folder_tabs(s, handed);
+    }
+    false
+}
+
+/// Folders the system opened with Lyre (Linux's `file://` launches, macOS's
+/// Finder): each becomes a tab in the window used last.
+fn files_opened(s: &mut App, paths: &[PathBuf], _tx: &mut Tx) {
+    let mut folders: Vec<PathBuf> = paths
+        .iter()
+        .filter_map(|path| if path.is_dir() { Some(path.clone()) } else { path.parent().map(Path::to_path_buf) })
+        .collect();
+    // The launch that started this process is already showing its folder.
+    if let Some(launched) = s.launch_folder.take()
+        && let Some(at) = folders.iter().position(|f| instance::same_folder(f, &launched))
+    {
+        folders.remove(at);
+    }
+    if folders.is_empty() || s.pick.is_some() {
+        return;
+    }
+    if multiwin::is_front(&s.window_key) {
+        open_folder_tabs(s, folders);
+    } else {
+        multiwin::open_in_front(folders);
+    }
+}
+
+/// Open each folder in a tab of its own, the last one showing.
+fn open_folder_tabs(s: &mut App, folders: Vec<PathBuf>) {
+    for folder in folders {
+        new_tab(s);
+        let folder = link_target_to_read(&folder).unwrap_or(folder);
+        go(s, folder);
+    }
+}
+
+/// Another window saved settings: read them again, keeping this window's own
+/// size, which is not shared (each window would keep writing its own back).
+fn reload_prefs(s: &mut App) {
+    let size = s.window_settled;
+    load_prefs(s);
+    s.window_settled = size;
+    s.prefs_sig = prefs_signature(s);
+}
+
+/// The fonts every window draws with, read once.
+static FONTS: std::sync::OnceLock<&'static [&'static [u8]]> = std::sync::OnceLock::new();
+
+/// What every Lyre window is: its scenes, view, input hooks and fonts.
+fn app_spec() -> AppSpec<App> {
+AppSpec::<App> {
+    scenes: &[
+        ("dark", |s| {
+            s.dark = true;
+            load(s, Fixture::Downloads);
+        }),
+        ("light", |s| {
+            s.dark = false;
+            load(s, Fixture::Downloads);
+        }),
+        ("custom", |s| {
+            s.theme = theme::Theme::Custom;
+            s.custom = theme::CustomTheme {
+                accent: c("#e81123"),
+                dark: true,
+                surface_tint: 0.08,
+                panel_opacity: 0.78,
+                blur_radius: 14.0,
+                backdrop: theme::BackdropStyle::Opaque,
+                corners: theme::CornerStyle::Standard,
+                fx_enabled: true,
+                fx_frosted: true,
+                fx_shadows: true,
+                fx_borders: true,
+            };
+            s.dark = s.custom.dark;
+            load(s, Fixture::Downloads);
+        }),
+        ("custompanel", |s| {
+            s.theme = theme::Theme::Custom;
+            s.custom = theme::CustomTheme {
+                accent: c("#4cc2ff"),
+                dark: true,
+                surface_tint: 0.10,
+                panel_opacity: 0.76,
+                blur_radius: 12.0,
+                backdrop: theme::BackdropStyle::Mica,
+                corners: theme::CornerStyle::Standard,
+                fx_enabled: true,
+                fx_frosted: true,
+                fx_shadows: true,
+                fx_borders: true,
+            };
+            s.dark = s.custom.dark;
+            s.custom_hex.text = s.custom.accent_hex();
+            s.custom_hex_invalid = false;
+            s.custom_open = true;
+            load(s, Fixture::Downloads);
+        }),
+        ("quickaccess", |s| load(s, Fixture::QuickAccess)),
+        // The home folder itself, with its own listing and breadcrumbs.
+        ("home", |s| open_home(s)),
+        ("downloads", |s| load(s, Fixture::Downloads)),
+        ("pictures", |s| load(s, Fixture::Screenshots)),
+        ("thispc", |s| {
+            navigate(s, 9);
+            // The reference capture this scene reproduces has the details
+            // pane open. The page itself no longer forces it: that is the
+            // person's setting, and turning it on for them was the bug.
+            s.preview = true;
+        }),
+        ("recyclebin", |s| open_recycle_bin(s)),
+        // The Cloud page with no drives, with a mock drive of each state,
+        // the add dialog, the Google guide, and a folder inside a drive.
+        ("cloud-empty", |s| cloudui::scene(s, "empty")),
+        ("cloud", |s| cloudui::scene(s, "drives")),
+        ("cloud-add", |s| cloudui::scene(s, "add")),
+        ("cloud-light", |s| {
+            s.dark = false;
+            cloudui::scene(s, "drives");
+        }),
+        ("cloud-add-light", |s| {
+            s.dark = false;
+            cloudui::scene(s, "add");
+        }),
+        ("cloud-google", |s| cloudui::scene(s, "google")),
+        ("cloud-remote", |s| cloudui::scene(s, "remote")),
+        ("cloud-files", |s| cloudui::scene(s, "files")),
+        ("list", |s| {
+            load(s, Fixture::Downloads);
+            s.mode = Mode::List;
+        }),
+        ("tiles", |s| {
+            load(s, Fixture::Downloads);
+            s.mode = Mode::Tiles;
+        }),
+        // The type-to-filter bar over a folder narrowed by what was typed.
+        // The fixture's authored day groups index the whole list, so they go.
+        ("filter", |s| {
+            load(s, Fixture::Downloads);
+            s.keep_order = false;
+            s.groups.clear();
+            s.quick_filter = "in".into();
+            refresh_visible(s);
+            if let Some(&ei) = s.visible.first() {
+                select_entry(s, ei);
+            }
+        }),
+        ("menu", |s| {
+            load(s, Fixture::Downloads);
+            s.menu = Some(Menu::Drop { kind: DropMenu::Sort, x: 336.0, y: 132.0 });
+        }),
+        ("address", |s| {
+            load(s, Fixture::Downloads);
+            begin_address_edit(s);
+        }),
+        ("drag", |s| {
+            load(s, Fixture::Downloads);
+            s.drag = Some(DragState {
+                paths: vec!["a.txt".into(), "b.txt".into()],
+                at: (500.0, 300.0),
+                shift: false,
+                target: Some(DropTarget::Folder(PathBuf::from(&s.entries[2].path))),
+                target_key: format!("row:{}", s.entries[2].path),
+                mode: fileops::Mode::Copy,
+            });
+        }),
+        ("oshover", |s| {
+            load(s, Fixture::Downloads);
+            s.os_hover = Some(format!("row:{}", s.entries[2].path));
+        }),
+        ("crumbmenu", |s| {
+            load(s, Fixture::Downloads);
+            s.tail_folders = fs::read_dir(&s.root)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter(|e| e.path().is_dir())
+                .take(6)
+                .map(|e| {
+                    (
+                        e.file_name().to_string_lossy().into_owned(),
+                        e.path().to_string_lossy().into_owned(),
+                    )
+                })
+                .collect();
+            s.menu = Some(Menu::Drop { kind: DropMenu::Subfolders, x: 700.0, y: 100.0 });
+        }),
+        ("favorites", |s| {
+            load(s, Fixture::QuickAccess);
+            s.quick_access_tab = 1;
+            let root = s.root.to_string_lossy().into_owned();
+            s.favorites = vec![root.clone(), format!("{}\\src", root)];
+            s.pinned = vec![root];
+        }),
+        ("reading", |s| {
+            load(s, Fixture::Downloads);
+            // A channel nothing ever answers, so the state is drawn as it
+            // looks while a folder is still being read.
+            let (_, rx) = std::sync::mpsc::channel();
+            s.scan_rx = Some(rx);
+            s.scan_seen = 1024;
+        }),
+        ("customize", |s| {
+            load(s, Fixture::Downloads);
+            open_customize(s, None, MenuScope::Items);
+        }),
+        ("context", |s| {
+            load(s, Fixture::Downloads);
+            s.menu = Some(Menu::Context { scope: CtxScope::Item, target: 0, x: 420.0, y: 200.0 });
+        }),
+        ("real", |s| {
+            s.view = View::Files;
+            s.mode = Mode::Details;
+        }),
+        ("deletedlg", |s| {
+            s.view = View::Files;
+            s.mode = Mode::Details;
+            s.selected = vec![0];
+            let paths = selected_paths(s);
+            open_dialog(s, Dialog::Delete { permanent: false, paths });
+        }),
+        ("transfer", |s| {
+            s.view = View::Files;
+            s.mode = Mode::Details;
+            let mut t = Transfer::new("Copying", 10);
+            t.name = "ubuntu-24.04.iso".into();
+            t.done = 3;
+            t.done_bytes = 450;
+            t.total_bytes = 1000;
+            t.speed_bps = 128.0 * 1024.0 * 1024.0;
+            s.transfer = Some(t);
+        }),
+        ("cut", |s| {
+            s.view = View::Files;
+            s.mode = Mode::Details;
+            if let Some(e) = s.entries.first() {
+                s.clipboard = Some((vec![PathBuf::from(&e.path)], fileops::Mode::Cut));
+            }
+        }),
+        ("renamedlg", |s| {
+            s.view = View::Files;
+            s.mode = Mode::Details;
+            if let Some(e) = s.entries.first() {
+                let mut edit = TextEdit::default();
+                edit.text = e.name.clone();
+                open_dialog(s, Dialog::Rename { path: PathBuf::from(&e.path), edit });
+            }
+        }),
+        ("search", |s| {
+            s.view = View::Files;
+            s.mode = Mode::Details;
+            s.searching = true;
+            s.search_busy = false;
+            s.search_matched = 3;
+            s.search_scanned = 128;
+            s.search_elapsed = 12;
+            s.search_query = "do".into();
+            s.search_edit.text = "do".into();
+            s.search_hits = s.entries.iter().take(3).enumerate().map(|(i, e)| {
+                search::Hit { entry: e.clone(), score: 100 - i as u32, indices: vec![0, 1] }
+            }).collect();
+        }),
+        ("moremenu", |s| {
+            s.view = View::Files;
+            s.mode = Mode::Details;
+            s.menu = Some(Menu::Drop { kind: DropMenu::More, x: 820.0, y: 120.0 });
+        }),
+        ("defaultdlg", |s| {
+            s.view = View::Files;
+            open_dialog(s, Dialog::DefaultManager);
+        }),
+        ("updatedlg", |s| {
+            s.view = View::Files;
+            s.update_offer = Some(updates::Offer {
+                version: "0.3.0".into(),
+                current: "0.2.0".into(),
+                notes: Some(UPDATE_SCENE_NOTES.into()),
+                url: "https://example.invalid/lyre.exe".into(),
+                signature: String::new(),
+            });
+            open_dialog(s, Dialog::Update);
+        }),
+        ("openwithdlg", |s| {
+            s.view = View::Files;
+            s.mode = Mode::Details;
+            let (path, name) = match s
+                .entries
+                .iter()
+                .find(|e| !e.is_dir && Path::new(&e.path).extension().is_some())
+                .or_else(|| s.entries.first())
+            {
+                Some(e) => (e.path.clone(), e.name.clone()),
+                None => (String::new(), String::new()),
+            };
+            let data = openwith::open_with(&path);
+            let selected = data
+                .default_app
+                .clone()
+                .or_else(|| data.apps.first().map(|app| app.id.clone()));
+            s.openwith_list = Some(OpenWithList {
+                path: path.clone(),
+                icons: openwith_icons(&data),
+                data: Some(data.clone()),
+            });
+            open_dialog(s, Dialog::OpenWith {
+                path,
+                name,
+                data: Some(data),
+                selected,
+                remember: true,
+            });
+        }),
+        // A real folder's first file with an extension, its right-click
+        // menu open and the "Open with" submenu showing beside it.
+        ("openwithmenu", |s| {
+            s.view = View::Files;
+            s.mode = Mode::Details;
+            let Some(index) = s
+                .entries
+                .iter()
+                .position(|e| !e.is_dir && Path::new(&e.path).extension().is_some())
+            else {
+                return;
+            };
+            let path = s.entries[index].path.clone();
+            let data = openwith::open_with(&path);
+            s.openwith_list = Some(OpenWithList {
+                path,
+                icons: openwith_icons(&data),
+                data: Some(data),
+            });
+            // Windows' own items would hold the menu back for their read.
+            s.shell_menu = false;
+            s.menu = Some(Menu::Context { scope: CtxScope::Item, target: index, x: 300.0, y: 120.0 });
+            s.openwith_sub = Some((300.0, 120.0));
+        }),
+        ("marquee", |s| {
+            load(s, Fixture::Downloads);
+            s.mode = Mode::Details;
+            s.groups.clear();
+            s.selected = s.visible.iter().take(4).copied().collect();
+            s.marquee = Some(Marquee { x0: 16.0, y0: 6.0, x1: 420.0, y1: 118.0, base: Vec::new(), auto_scroll: 0 });
+        }),
+    ],
+    poll: Some(poll),
+    on_key: Some(handle_key),
+    fonts: FONTS.get_or_init(|| {
+        let at = std::time::Instant::now();
+        let fonts = load_fonts();
+        timing("fonts", at);
+        fonts
+    }),
+    families: ("Segoe UI, Inter", "Consolas, IBM Plex Mono"),
+    ..AppSpec::new("Lyre", (1076.0, 600.0), init, view)
+}
+}
+
 fn main() {
     let start = *PROCESS_START.get_or_init(std::time::Instant::now);
     record_panics();
@@ -14064,6 +14804,12 @@ fn main() {
     if !picking && defaultmanager::forward_unhostable_launch() {
         return;
     }
+    // One process for every folder opened while Lyre runs: a later launch hands
+    // its folder to the running window as a tab and ends here. An Open or Save
+    // dialog answers its own app, so it never joins or takes the instance.
+    if !picking && !is_headless() && !instance::claim() {
+        return;
+    }
     // Win+E is launched by full path, so no shell verb catches it: a helper
     // takes the key while Lyre is the folder handler.
     if !picking && !is_headless() {
@@ -14073,312 +14819,6 @@ fn main() {
     // and pins the 0.2 application left behind.
     import_legacy_library();
     timing("legacy import", start);
-    let spec = AppSpec::<App> {
-        scenes: &[
-            ("dark", |s| {
-                s.dark = true;
-                load(s, Fixture::Downloads);
-            }),
-            ("light", |s| {
-                s.dark = false;
-                load(s, Fixture::Downloads);
-            }),
-            ("custom", |s| {
-                s.theme = theme::Theme::Custom;
-                s.custom = theme::CustomTheme {
-                    accent: c("#e81123"),
-                    dark: true,
-                    surface_tint: 0.08,
-                    panel_opacity: 0.78,
-                    blur_radius: 14.0,
-                    backdrop: theme::BackdropStyle::Opaque,
-                    corners: theme::CornerStyle::Standard,
-                    fx_enabled: true,
-                    fx_frosted: true,
-                    fx_shadows: true,
-                    fx_borders: true,
-                };
-                s.dark = s.custom.dark;
-                load(s, Fixture::Downloads);
-            }),
-            ("custompanel", |s| {
-                s.theme = theme::Theme::Custom;
-                s.custom = theme::CustomTheme {
-                    accent: c("#4cc2ff"),
-                    dark: true,
-                    surface_tint: 0.10,
-                    panel_opacity: 0.76,
-                    blur_radius: 12.0,
-                    backdrop: theme::BackdropStyle::Mica,
-                    corners: theme::CornerStyle::Standard,
-                    fx_enabled: true,
-                    fx_frosted: true,
-                    fx_shadows: true,
-                    fx_borders: true,
-                };
-                s.dark = s.custom.dark;
-                s.custom_hex.text = s.custom.accent_hex();
-                s.custom_hex_invalid = false;
-                s.custom_open = true;
-                load(s, Fixture::Downloads);
-            }),
-            ("quickaccess", |s| load(s, Fixture::QuickAccess)),
-            // The home folder itself, with its own listing and breadcrumbs.
-            ("home", |s| open_home(s)),
-            ("downloads", |s| load(s, Fixture::Downloads)),
-            ("pictures", |s| load(s, Fixture::Screenshots)),
-            ("thispc", |s| {
-                navigate(s, 9);
-                // The reference capture this scene reproduces has the details
-                // pane open. The page itself no longer forces it: that is the
-                // person's setting, and turning it on for them was the bug.
-                s.preview = true;
-            }),
-            ("recyclebin", |s| open_recycle_bin(s)),
-            // The Cloud page with no drives, with a mock drive of each state,
-            // the add dialog, the Google guide, and a folder inside a drive.
-            ("cloud-empty", |s| cloudui::scene(s, "empty")),
-            ("cloud", |s| cloudui::scene(s, "drives")),
-            ("cloud-add", |s| cloudui::scene(s, "add")),
-            ("cloud-light", |s| {
-                s.dark = false;
-                cloudui::scene(s, "drives");
-            }),
-            ("cloud-add-light", |s| {
-                s.dark = false;
-                cloudui::scene(s, "add");
-            }),
-            ("cloud-google", |s| cloudui::scene(s, "google")),
-            ("cloud-remote", |s| cloudui::scene(s, "remote")),
-            ("cloud-files", |s| cloudui::scene(s, "files")),
-            ("list", |s| {
-                load(s, Fixture::Downloads);
-                s.mode = Mode::List;
-            }),
-            ("tiles", |s| {
-                load(s, Fixture::Downloads);
-                s.mode = Mode::Tiles;
-            }),
-            // The type-to-filter bar over a folder narrowed by what was typed.
-            // The fixture's authored day groups index the whole list, so they go.
-            ("filter", |s| {
-                load(s, Fixture::Downloads);
-                s.keep_order = false;
-                s.groups.clear();
-                s.quick_filter = "in".into();
-                refresh_visible(s);
-                if let Some(&ei) = s.visible.first() {
-                    select_entry(s, ei);
-                }
-            }),
-            ("menu", |s| {
-                load(s, Fixture::Downloads);
-                s.menu = Some(Menu::Drop { kind: DropMenu::Sort, x: 336.0, y: 132.0 });
-            }),
-            ("address", |s| {
-                load(s, Fixture::Downloads);
-                begin_address_edit(s);
-            }),
-            ("drag", |s| {
-                load(s, Fixture::Downloads);
-                s.drag = Some(DragState {
-                    paths: vec!["a.txt".into(), "b.txt".into()],
-                    at: (500.0, 300.0),
-                    shift: false,
-                    target: Some(DropTarget::Folder(PathBuf::from(&s.entries[2].path))),
-                    target_key: format!("row:{}", s.entries[2].path),
-                    mode: fileops::Mode::Copy,
-                });
-            }),
-            ("oshover", |s| {
-                load(s, Fixture::Downloads);
-                s.os_hover = Some(format!("row:{}", s.entries[2].path));
-            }),
-            ("crumbmenu", |s| {
-                load(s, Fixture::Downloads);
-                s.tail_folders = fs::read_dir(&s.root)
-                    .into_iter()
-                    .flatten()
-                    .flatten()
-                    .filter(|e| e.path().is_dir())
-                    .take(6)
-                    .map(|e| {
-                        (
-                            e.file_name().to_string_lossy().into_owned(),
-                            e.path().to_string_lossy().into_owned(),
-                        )
-                    })
-                    .collect();
-                s.menu = Some(Menu::Drop { kind: DropMenu::Subfolders, x: 700.0, y: 100.0 });
-            }),
-            ("favorites", |s| {
-                load(s, Fixture::QuickAccess);
-                s.quick_access_tab = 1;
-                let root = s.root.to_string_lossy().into_owned();
-                s.favorites = vec![root.clone(), format!("{}\\src", root)];
-                s.pinned = vec![root];
-            }),
-            ("reading", |s| {
-                load(s, Fixture::Downloads);
-                // A channel nothing ever answers, so the state is drawn as it
-                // looks while a folder is still being read.
-                let (_, rx) = std::sync::mpsc::channel();
-                s.scan_rx = Some(rx);
-                s.scan_seen = 1024;
-            }),
-            ("customize", |s| {
-                load(s, Fixture::Downloads);
-                open_customize(s, None, MenuScope::Items);
-            }),
-            ("context", |s| {
-                load(s, Fixture::Downloads);
-                s.menu = Some(Menu::Context { scope: CtxScope::Item, target: 0, x: 420.0, y: 200.0 });
-            }),
-            ("real", |s| {
-                s.view = View::Files;
-                s.mode = Mode::Details;
-            }),
-            ("deletedlg", |s| {
-                s.view = View::Files;
-                s.mode = Mode::Details;
-                s.selected = vec![0];
-                let paths = selected_paths(s);
-                open_dialog(s, Dialog::Delete { permanent: false, paths });
-            }),
-            ("transfer", |s| {
-                s.view = View::Files;
-                s.mode = Mode::Details;
-                let mut t = Transfer::new("Copying", 10);
-                t.name = "ubuntu-24.04.iso".into();
-                t.done = 3;
-                t.done_bytes = 450;
-                t.total_bytes = 1000;
-                t.speed_bps = 128.0 * 1024.0 * 1024.0;
-                s.transfer = Some(t);
-            }),
-            ("cut", |s| {
-                s.view = View::Files;
-                s.mode = Mode::Details;
-                if let Some(e) = s.entries.first() {
-                    s.clipboard = Some((vec![PathBuf::from(&e.path)], fileops::Mode::Cut));
-                }
-            }),
-            ("renamedlg", |s| {
-                s.view = View::Files;
-                s.mode = Mode::Details;
-                if let Some(e) = s.entries.first() {
-                    let mut edit = TextEdit::default();
-                    edit.text = e.name.clone();
-                    open_dialog(s, Dialog::Rename { path: PathBuf::from(&e.path), edit });
-                }
-            }),
-            ("search", |s| {
-                s.view = View::Files;
-                s.mode = Mode::Details;
-                s.searching = true;
-                s.search_busy = false;
-                s.search_matched = 3;
-                s.search_scanned = 128;
-                s.search_elapsed = 12;
-                s.search_query = "do".into();
-                s.search_edit.text = "do".into();
-                s.search_hits = s.entries.iter().take(3).enumerate().map(|(i, e)| {
-                    search::Hit { entry: e.clone(), score: 100 - i as u32, indices: vec![0, 1] }
-                }).collect();
-            }),
-            ("moremenu", |s| {
-                s.view = View::Files;
-                s.mode = Mode::Details;
-                s.menu = Some(Menu::Drop { kind: DropMenu::More, x: 820.0, y: 120.0 });
-            }),
-            ("defaultdlg", |s| {
-                s.view = View::Files;
-                open_dialog(s, Dialog::DefaultManager);
-            }),
-            ("updatedlg", |s| {
-                s.view = View::Files;
-                s.update_offer = Some(updates::Offer {
-                    version: "0.3.0".into(),
-                    current: "0.2.0".into(),
-                    notes: Some(UPDATE_SCENE_NOTES.into()),
-                    url: "https://example.invalid/lyre.exe".into(),
-                    signature: String::new(),
-                });
-                open_dialog(s, Dialog::Update);
-            }),
-            ("openwithdlg", |s| {
-                s.view = View::Files;
-                s.mode = Mode::Details;
-                let (path, name) = match s
-                    .entries
-                    .iter()
-                    .find(|e| !e.is_dir && Path::new(&e.path).extension().is_some())
-                    .or_else(|| s.entries.first())
-                {
-                    Some(e) => (e.path.clone(), e.name.clone()),
-                    None => (String::new(), String::new()),
-                };
-                let data = openwith::open_with(&path);
-                let selected = data
-                    .default_app
-                    .clone()
-                    .or_else(|| data.apps.first().map(|app| app.id.clone()));
-                s.openwith_list = Some(OpenWithList {
-                    path: path.clone(),
-                    icons: openwith_icons(&data),
-                    data: Some(data.clone()),
-                });
-                open_dialog(s, Dialog::OpenWith {
-                    path,
-                    name,
-                    data: Some(data),
-                    selected,
-                    remember: true,
-                });
-            }),
-            // A real folder's first file with an extension, its right-click
-            // menu open and the "Open with" submenu showing beside it.
-            ("openwithmenu", |s| {
-                s.view = View::Files;
-                s.mode = Mode::Details;
-                let Some(index) = s
-                    .entries
-                    .iter()
-                    .position(|e| !e.is_dir && Path::new(&e.path).extension().is_some())
-                else {
-                    return;
-                };
-                let path = s.entries[index].path.clone();
-                let data = openwith::open_with(&path);
-                s.openwith_list = Some(OpenWithList {
-                    path,
-                    icons: openwith_icons(&data),
-                    data: Some(data),
-                });
-                // Windows' own items would hold the menu back for their read.
-                s.shell_menu = false;
-                s.menu = Some(Menu::Context { scope: CtxScope::Item, target: index, x: 300.0, y: 120.0 });
-                s.openwith_sub = Some((300.0, 120.0));
-            }),
-            ("marquee", |s| {
-                load(s, Fixture::Downloads);
-                s.mode = Mode::Details;
-                s.groups.clear();
-                s.selected = s.visible.iter().take(4).copied().collect();
-                s.marquee = Some(Marquee { x0: 16.0, y0: 6.0, x1: 420.0, y1: 118.0, base: Vec::new(), auto_scroll: 0 });
-            }),
-        ],
-        poll: Some(poll),
-        on_key: Some(handle_key),
-        fonts: {
-            let at = std::time::Instant::now();
-            let fonts = load_fonts();
-            timing("fonts", at);
-            fonts
-        },
-        families: ("Segoe UI, Inter", "Consolas, IBM Plex Mono"),
-        ..AppSpec::new("Lyre", (1076.0, 600.0), init, view)
-    };
     // The launch used to build a whole second App here just to say what it had
     // scanned: one folder read and every preference, twice, before the window
     // existed. The entry count is a development aid, so it is only asked for
@@ -14394,9 +14834,9 @@ fn main() {
             probe.scan_ms
         );
     }
-    // One window, no system frame. The tab strip is the titlebar now, so the
-    // drawn minimize/maximize/close controls and window_drag own that job;
-    // leaving decorations on would stack a second, native bar above it.
+    // No system frame. The tab strip is the titlebar now, so the drawn
+    // minimize/maximize/close controls and window_drag own that job; leaving
+    // decorations on would stack a second, native bar above it.
     run_windows(move |displays| {
         // Open at the size the window was last left at, clamped to the screen it
         // will actually open on so a size remembered from a larger display still
@@ -14417,40 +14857,7 @@ fn main() {
             });
             center_on_screen(size, display.position, display.size)
         });
-        let (wants_transparent, startup_backdrop, startup_dark) = startup_backdrop_prefs();
-        let startup_transparent = wants_transparent || cfg!(target_os = "macos");
-        // macOS rounds a transparent borderless window through Rune's own corner
-        // radius; Windows rounds through DWM in frame::install; Linux leaves the
-        // corners to the compositor.
-        let window = WindowSpec::new("main", spec).configured_options(
-            WindowOptions {
-                borderless: true,
-                resizable: true,
-                position,
-                min_size: Some((MIN_W, MIN_H)),
-                physical_size: physical,
-                transparent: startup_transparent,
-                ..Default::default()
-            }
-            .macos(rune::MacWindowOptions::default().corner_radius(8.0)),
-        );
-        // The folder watch rescan lands on a worker thread; this handle is how
-        // it wakes the event loop without any polling timer on the UI side.
-        let app_handle = window.app.handle();
-        let wake = app_handle.clone();
-        app_handle.update(move |s: &mut App, _tx: &mut Tx| {
-            s.waker = Some(std::sync::Arc::new(move || wake.wake()));
-            s.startup_transparent = startup_transparent;
-            s.applied_backdrop = Some((startup_backdrop, startup_dark));
-        });
-        let window = window.on_created(move |handle| {
-            frame::install(&handle);
-            frame::apply_backdrop_to(&handle, startup_backdrop, startup_dark);
-            if picking && let Some(hwnd) = frame::hwnd() {
-                picker::attach_window(hwnd);
-            }
-        });
-        [window.boxed()]
+        [lyre_window(multiwin::FIRST.to_string(), None, position, physical, picking).boxed()]
     });
     // Closed without an answer (the title bar's close, Alt+F4): the app is told
     // the pick was cancelled rather than left to show its fallback.
@@ -17008,6 +17415,182 @@ mod tab_close_tests {
         // Anywhere else is not a tab, so the press does nothing.
         assert!(!close_tab_at_path(&mut s, "main/tabs/rail-0"));
         assert_eq!(s.tabs.len(), 1, "a press off the strip closes nothing");
+    }
+}
+
+#[cfg(test)]
+mod tab_window_tests {
+    use super::*;
+
+    fn scratch(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("lyre-tabwin-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// The name each tab shows, the showing one from the live state.
+    fn names(s: &App) -> Vec<String> {
+        (0..s.tabs.len()).map(|i| if i == s.active_tab { s.tab.clone() } else { s.tabs[i].name.clone() }).collect()
+    }
+
+    fn with_folders(dirs: &[&Path]) -> App {
+        let mut s = init();
+        open_folder_tabs(&mut s, dirs.iter().map(|d| d.to_path_buf()).collect());
+        s
+    }
+
+    #[test]
+    fn a_tab_let_go_on_the_strip_lands_between_the_tabs_it_is_over() {
+        assert_eq!(tab_slot_at(0.0, 3), 0);
+        assert_eq!(tab_slot_at(TAB_STRIP_PAD + 80.0, 3), 0);
+        assert_eq!(tab_slot_at(TAB_STRIP_PAD + 100.0, 3), 1);
+        assert_eq!(tab_slot_at(TAB_STRIP_PAD + 2.0 * (TAB_W + TAB_GAP) + 120.0, 3), 3);
+        assert_eq!(tab_slot_at(5000.0, 3), 3, "past the last tab is after it");
+        assert!(on_tab_strip([200.0, 10.0], 800.0));
+        assert!(on_tab_strip([200.0, TAB_H + TAB_TEAR - 1.0], 800.0));
+        assert!(!on_tab_strip([200.0, TAB_H + TAB_TEAR + 1.0], 800.0), "pulled down off the strip");
+        assert!(!on_tab_strip([-TAB_TEAR - 1.0, 10.0], 800.0), "pulled out past the window's side");
+    }
+
+    #[test]
+    fn opened_folders_become_tabs_of_the_running_window() {
+        let a = scratch("open-a");
+        let b = scratch("open-b");
+        let s = with_folders(&[&a, &b]);
+        assert_eq!(s.tabs.len(), 3, "the launch's own tab plus one per folder");
+        assert_eq!(s.active_tab, 2, "the last folder opened shows");
+        assert_eq!(s.root, b);
+        assert_eq!(s.tabs[1].root, a);
+    }
+
+    #[test]
+    fn reordering_keeps_the_showing_tab_showing() {
+        let (a, b) = (scratch("order-a"), scratch("order-b"));
+        let mut s = with_folders(&[&a, &b]);
+        let before = names(&s);
+        // The showing tab (the last) moves to the front.
+        move_tab(&mut s, 2, 0);
+        assert_eq!(names(&s), vec![before[2].clone(), before[0].clone(), before[1].clone()]);
+        assert_eq!(s.active_tab, 0);
+        assert_eq!(s.root, b, "the window still shows the tab that moved");
+        // Another tab moved past the showing one shifts it along.
+        move_tab(&mut s, 2, 0);
+        assert_eq!(s.active_tab, 1);
+        assert_eq!(s.root, b);
+        // Let go where it was taken: nothing moves.
+        move_tab(&mut s, 1, 1);
+        move_tab(&mut s, 1, 2);
+        assert_eq!(s.active_tab, 1);
+    }
+
+    #[test]
+    fn a_tab_moved_to_another_window_keeps_its_place_and_history() {
+        let (a, b) = (scratch("move-a"), scratch("move-b"));
+        let mut from = with_folders(&[&a]);
+        go(&mut from, b.clone());
+        from.selected = Vec::new();
+        assert_eq!(from.history.last().map(|spot| spot.root.clone()), Some(a.clone()));
+        let mut to = init();
+        to.window_key = "lyre-test-target".into();
+        // The showing tab leaves; the window shows the tab beside it.
+        let tab = detach_tab(&mut from, 1);
+        assert_eq!(from.tabs.len(), 1);
+        assert_ne!(from.root, b);
+        assert_eq!(tab.root, b);
+        // The other window takes it at the front and shows it, history and all.
+        multiwin::register("lyre-test-target", rune::App::new(app_spec()).handle());
+        assert!(multiwin::hand_tab("lyre-test-target", tab, 0));
+        receive_tabs(&mut to);
+        multiwin::closed("lyre-test-target");
+        assert_eq!(to.tabs.len(), 2);
+        assert_eq!(to.active_tab, 0);
+        assert_eq!(to.root, b);
+        assert_eq!(to.history.last().map(|spot| spot.root.clone()), Some(a.clone()));
+        assert!(go_back(&mut to), "the moved tab can still go back");
+        assert_eq!(to.root, a);
+    }
+
+    #[test]
+    fn a_torn_out_tab_opens_as_its_own_window_state() {
+        let a = scratch("torn");
+        std::fs::write(a.join("note.txt"), "x").unwrap();
+        let mut from = with_folders(&[&a]);
+        from.entries = scan(&a).0;
+        refresh_visible(&mut from);
+        let tab = capture_tab(&from);
+        let s = init_with(Some(tab));
+        assert_eq!(s.tabs.len(), 1);
+        assert_eq!(s.root, a);
+        assert_eq!(s.entries.len(), 1, "the listing comes with the tab");
+        assert!(s.startup_check_done, "only the launch's window offers updates");
+        assert!(s.launch_folder.is_none());
+    }
+
+    #[test]
+    fn the_launchs_own_folder_handed_back_does_not_open_twice() {
+        let (a, b) = (scratch("launch-a"), scratch("launch-b"));
+        let mut s = init();
+        s.launch_folder = Some(a.clone());
+        let mut rt = rune::Runtime::new(init(), view, (800.0, 600.0), rune::Env::new(true, 1.0));
+        rt.update(|_, tx| {
+            files_opened(&mut s, std::slice::from_ref(&a), tx);
+            assert_eq!(s.tabs.len(), 1, "the folder the window opened with is not a new tab");
+            std::fs::write(b.join("note.txt"), "x").unwrap();
+            files_opened(&mut s, &[a.clone(), b.join("note.txt")], tx);
+        });
+        assert_eq!(s.tabs.len(), 3, "later it is, and a file opens its folder");
+        assert_eq!(s.root, b);
+    }
+
+    fn rect_of(rt: &rune::Runtime<App>, key: &str) -> [f32; 4] {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("no element keyed {key}"))
+            .rect
+    }
+
+    /// A tab dragged along the strip and let go past the last one moves there
+    /// and is the one showing: the release that ends the drag must not also
+    /// count as a press on whatever tab now sits where the drag began.
+    #[test]
+    fn a_tab_dragged_along_the_strip_moves_and_shows() {
+        let (a, b) = (scratch("strip-a"), scratch("strip-b"));
+        let mut rt = rune::Runtime::new(with_folders(&[&a, &b]), view, (1000.0, 600.0), rune::Env::new(true, 1.0));
+        rt.update(|s, _tx| {
+            s.rect_window.set([0.0, 0.0, 1000.0, 600.0]);
+            switch_tab(s, 0);
+        });
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        let first = rt.state.tabs[0].root.clone();
+        let tab = rect_of(&rt, "tab-0");
+        let (x, y) = (tab[0] + 40.0, tab[1] + tab[3] * 0.5);
+        let end = TAB_STRIP_PAD + 3.0 * (TAB_W + TAB_GAP) - 20.0;
+        rt.pointer_down(x, y);
+        rt.pointer_move(x + 30.0, y);
+        rt.pointer_move(end, y + 2.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.tab_drag.as_ref().is_some_and(|d| d.moved && !d.torn), "the tab is held along the strip");
+        rt.pointer_up(end, y + 2.0);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.tab_drag.is_none());
+        assert_eq!(rt.state.tabs.len(), 3);
+        assert_eq!(rt.state.active_tab, 2, "the moved tab is last, and still showing");
+        assert_eq!(rt.state.root, first);
+    }
+
+    #[test]
+    fn settings_another_window_saved_keep_this_windows_size() {
+        let mut s = init();
+        s.window_settled = (1234, 567);
+        let favorites = s.favorites.clone();
+        reload_prefs(&mut s);
+        assert_eq!(s.window_settled, (1234, 567));
+        assert_eq!(s.favorites, favorites);
+        assert_eq!(s.prefs_sig, prefs_signature(&s), "nothing reads as changed, so nothing is written back");
     }
 }
 

@@ -6,10 +6,18 @@ release notes rather than a second copy of them.
 
 ## [Unreleased]
 
+## [0.4.3]
+
+An incremental release: folders open as tabs in the running window, tabs move between windows, and Win+E stops opening a terminal.
+
 ### Added
 
 - **Folders open as tabs.** Opening a folder from the desktop, another app or Win+E while Lyre runs adds a tab to the window used last and brings it forward, instead of opening another window. [docs/behaviour.md](docs/behaviour.md#tabs-and-windows)
 - **Drag tabs between windows.** Drag a tab along the strip to reorder it, off the strip to open it in a window of its own, or onto another Lyre window's strip to move it there, folder, listing and history included. A window's only tab moves the window, and joins another window when dropped on its strip. Settings changed in one window show in the others at once.
+
+### Fixed
+
+- **Win+E at sign-in (Windows).** Turning on "Take Win+E even with Lyre closed" from a development build left that build in the sign-in entry, so after installing Lyre a terminal opened at sign-in and closing it stopped Win+E. Lyre now points the entry back at the installed app when it starts.
 
 ## [0.4.2]
 
